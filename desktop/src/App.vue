@@ -1,0 +1,669 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref, toRaw } from 'vue'
+import { Activity, CheckCircle2, Clipboard, Copy, Download, EllipsisVertical, FileDown, FileInput, FileUp, Network, Pencil, Pin, Plus, Power, RefreshCw, RotateCcw, Server, Settings, Share2, Trash2, Wifi } from '@lucide/vue'
+import * as api from './api'
+import { devices, formatSpeed, type Favorite, type Profile, type PublicNode, type Snapshot } from './model'
+import StyledSelect, { type SelectOption } from './components/StyledSelect.vue'
+import DeviceIcon from './components/DeviceIcon.vue'
+import CurveSidebar from './components/CurveSidebar.vue'
+import packageInfo from '../package.json'
+
+type Page = 'network' | 'online' | 'server' | 'settings'
+type EditTab = 'basic' | 'route' | 'advanced'
+const pages: { id: Page; name: string; icon: string; description: string }[] = [
+  { id: 'network', name: '网络', icon: '/nav-network.png', description: '管理你的虚拟内网' },
+  { id: 'online', name: '联机', icon: '/nav-online.png', description: '通过联机码快速连接' },
+  { id: 'server', name: '服务器', icon: '/nav-server.png', description: '选择可靠的入口节点' },
+  { id: 'settings', name: '设置', icon: '/nav-setup.png', description: '应用与本机配置' },
+]
+const page = ref<Page>('network')
+const sidebarItems = pages.map(item => ({ id: item.id, title: item.name }))
+const data = ref<Snapshot | null>(null)
+const busy = ref('')
+const message = ref('')
+const messageError = ref(false)
+const selectedProfile = ref('')
+const publicList = ref<PublicNode[]>([])
+const publicLoading = ref(false)
+const publicError = ref('')
+const favoriteName = ref('')
+const favoriteUrl = ref('')
+const guestCode = ref('')
+const onlineMode = ref<'host' | 'guest'>('host')
+const linkMessage = ref('')
+const linkMessageError = ref(false)
+const selectedPublicId = ref<number | null>(null)
+const selectedFavoriteUrl = ref('')
+const favoriteEditorOpen = ref(false)
+const deviceIconTarget = ref<{ key: string; hostname: string } | null>(null)
+const deviceIconOptions = [
+  { type: 'wifi', label: 'WiFi' }, { type: 'phone', label: '手机' },
+  { type: 'desktop', label: '台式机' }, { type: 'laptop', label: '笔记本' },
+  { type: 'server', label: '服务器' }, { type: 'nas', label: 'NAS' },
+]
+const profileMenuOpen = ref('')
+const editorOpen = ref(false)
+const editTab = ref<EditTab>('basic')
+const draft = ref<Profile | null>(null)
+const lines = ref<Record<string, string>>({})
+const listenPort = ref('')
+const listenPortChanged = ref(false)
+const copySource = ref('')
+const chooseServers = ref(false)
+const showSecret = ref(false)
+const updateChecking = ref(false)
+const updateStatus = ref('从 GitHub Releases 检查 Windows 安装版。')
+const updateInfo = ref<api.DesktopUpdate | null>(null)
+const updateDownloaded = ref(false)
+const updateDownloading = ref(false)
+const updateInstalling = ref(false)
+const importInput = ref<HTMLInputElement | null>(null)
+const traffic = ref<Record<string, { down: number; up: number }>>({})
+let timer: ReturnType<typeof setInterval> | undefined
+let startupTimer: ReturnType<typeof setInterval> | undefined
+let startupRefreshUntil = 0
+let noticeTimer: ReturnType<typeof setTimeout> | undefined
+let polling = false
+const lastSample = new Map<string, number>()
+const sampleByPeer = new Map<string, { rx: number; tx: number }>()
+const shownListenerErrors = new Map<string, string>()
+const oneClickInstance = 'QtET-OneClick'
+const appVersion = packageInfo.version
+const themeStorageKey = 'kotier-desktop-theme'
+const darkMode = ref(localStorage.getItem(themeStorageKey) === 'dark')
+document.documentElement.dataset.theme = darkMode.value ? 'dark' : 'light'
+const sidebarColors = computed(() => darkMode.value ? {
+  '--csb-rail': '#111315', '--csb-surface': '#000000', '--csb-active': '#203754',
+  '--csb-text': '#e6edf7', '--csb-muted': '#a6b8ce', '--csb-hover': '#1b2d42', '--csb-focus': '#8dbbff',
+} : {
+  '--csb-rail': '#ffffff', '--csb-surface': '#ffffff', '--csb-active': '#eaf2ff',
+  '--csb-text': '#26364a', '--csb-muted': '#536d8a', '--csb-hover': '#f1f6ff', '--csb-focus': '#1677f8',
+})
+
+const profiles = computed(() => data.value?.profiles ?? [])
+const favorites = computed(() => data.value?.favorites ?? [])
+const runtime = computed(() => data.value?.runtime ?? {})
+const runningProfiles = computed(() => profiles.value.filter(profile => Boolean(runtime.value[profile.instance_name])))
+const runningCount = computed(() => Object.keys(runtime.value).length)
+const oneClickRunning = computed(() => Boolean(runtime.value[oneClickInstance]))
+const oneClickCode = computed(() => data.value?.one_click)
+const currentProfile = computed(() => profiles.value.find(profile => profile.instance_name === selectedProfile.value))
+const allDevices = computed(() => Object.entries(runtime.value).flatMap(([instance, info]) =>
+  devices(info).map(device => ({ ...device, instance, network: profiles.value.find(profile => profile.instance_name === instance)?.network_label ||
+    profiles.value.find(profile => profile.instance_name === instance)?.network_name || (instance === 'QtET-OneClick' ? '联机房间' : instance) }))))
+const selectedDevices = computed(() => devices(runtime.value[selectedProfile.value]))
+const roomDevices = computed(() => devices(runtime.value[oneClickInstance]))
+const roomLocalIp = computed(() => roomDevices.value.find(device => device.local)?.ip || '--')
+const roomHostIp = computed(() => roomDevices.value.find(device => !device.local && device.hostname.toLowerCase() === 'host')?.ip || '--')
+const roomPeerCount = computed(() => roomDevices.value.filter(device => !device.local && device.connection !== 'server').length)
+const roomRuntimeError = computed(() => runtime.value[oneClickInstance]?.error_msg || '')
+const localDevice = computed(() => selectedDevices.value.find(device => device.local))
+const aggregateTraffic = computed(() => Object.values(traffic.value).reduce((total, sample) => ({ down: total.down + sample.down, up: total.up + sample.up }), { down: 0, up: 0 }))
+const aggregateLatency = computed(() => Object.values(runtime.value).flatMap(info => devices(info).map(device => device.latency)).filter(value => value > 0).sort((a, b) => a - b)[0] ?? 0)
+const directAddress = computed(() => {
+  if (localDevice.value?.ip && localDevice.value.ip !== '--') return localDevice.value.ip
+  const profile = currentProfile.value
+  if (profile && !runtime.value[profile.instance_name] && !profile.dhcp) return String(profile.ipv4 || '').split('/')[0] || '--'
+  return '--'
+})
+const directHostname = computed(() => localDevice.value?.hostname || currentProfile.value?.hostname || '')
+const directIpModeText = computed(() => currentProfile.value?.dhcp === false ? '恢复 DHCP' : '固定此 IP')
+const directActionsEnabled = computed(() => Boolean(currentProfile.value && directAddress.value !== '--' && !busy.value))
+const communityStatusUrl = 'https://info.qtet.cn/uptime/easytier'
+const selectedPage = computed(() => pages.find(item => item.id === page.value)!)
+const selectedPublicNode = computed(() => publicList.value.find(item => item.id === selectedPublicId.value))
+const selectedFavorite = computed(() => favorites.value.find(item => item.url === selectedFavoriteUrl.value))
+const roomStatusText = computed(() => {
+  if (roomRuntimeError.value) return roomRuntimeError.value
+  if (busy.value === '创建房间') return '正在启动房间…'
+  if (busy.value === '加入房间') return '正在连接房间节点…'
+  if (busy.value === '关闭房间' || busy.value === '离开房间') return '正在断开连接…'
+  if (!oneClickRunning.value) return onlineMode.value === 'host' ? '等待创建房间' : '尚未加入联机房间'
+  if (onlineMode.value === 'host') return '房间运行中'
+  if (roomLocalIp.value === '--') return '已连接房间网络，正在获取虚拟 IP…'
+  if (roomHostIp.value === '--') return '已连接房间网络，正在等待房主节点…'
+  return '已成功加入联机房间'
+})
+const selectableServers = computed(() => {
+  const options = new Map<string, string>()
+  favorites.value.forEach(item => options.set(item.url, item.name || item.url))
+  publicList.value.forEach(item => options.set(item.url, item.description || item.url))
+  return [...options].map(([url, name]) => ({ url, name }))
+})
+const profileOptions = computed<SelectOption[]>(() => [{ value: '', label: '选择网络配置' }, ...profiles.value.map(profile => ({ value: profile.instance_name, label: profileName(profile) }))])
+const protocolOptions: SelectOption[] = ['', 'udp', 'tcp', 'wg', 'ws', 'wss'].map(value => ({ value, label: value || '默认' }))
+const encryptionOptions: SelectOption[] = ['aes-gcm', 'xor', 'chacha20', 'aes-gcm-256', 'openssl-aes128-gcm', 'openssl-aes256-gcm', 'openssl-chacha20'].map(value => ({ value, label: value }))
+const protocolSelection = computed({
+  get: () => String(draft.value?.default_protocol ?? ''),
+  set: (value: string) => { if (draft.value) draft.value.default_protocol = value },
+})
+const encryptionSelection = computed({
+  get: () => String(draft.value?.encryption_algorithm ?? 'aes-gcm'),
+  set: (value: string) => { if (draft.value) draft.value.encryption_algorithm = value },
+})
+
+const generalFlags = [
+  ['latency_first', '低延迟优先'], ['private_mode', '私有模式'], ['enable_encryption', '启用加密'],
+  ['enable_ipv6', '启用 IPv6'], ['no_tun', '无 TUN 模式'], ['use_smoltcp', '使用 smoltcp'],
+  ['enable_kcp_proxy', '启用 KCP 代理'], ['disable_kcp_input', '禁用 KCP 输入'],
+  ['enable_quic_proxy', '启用 QUIC 代理'], ['disable_quic_input', '禁用 QUIC 输入'],
+  ['disable_relay_kcp', '禁用 KCP 中继'], ['disable_relay_quic', '禁用 QUIC 中继'],
+  ['enable_relay_foreign_network_kcp', 'KCP 转发其他网络'],
+  ['enable_relay_foreign_network_quic', 'QUIC 转发其他网络'],
+  ['enable_udp_broadcast_relay', 'UDP 广播中继'], ['bind_device', '绑定当前设备'],
+  ['multi_thread', '多线程运行'], ['system_forwarding', '系统转发'],
+] as const
+const p2pFlags = [
+  ['disable_p2p', '禁用 P2P'], ['need_p2p', '强制 P2P'], ['lazy_p2p', '延迟建立 P2P'],
+  ['p2p_only', '仅 P2P'], ['disable_udp_hole_punching', '禁用 UDP 打洞'],
+  ['disable_tcp_hole_punching', '禁用 TCP 打洞'], ['disable_sym_hole_punching', '禁用对称 NAT 打洞'],
+  ['disable_upnp', '禁用 UPnP'], ['enable_exit_node', '启用退出节点'],
+  ['accept_dns', '接收魔法 DNS'], ['relay_all_peer_rpc', '转发所有 Peer RPC'],
+] as const
+const lineKeys = ['servers', 'listen_addresses', 'custom_routes', 'exit_nodes', 'proxy_networks', 'foreign_network_whitelist']
+
+function notify(value: string, error = false) {
+  message.value = value
+  messageError.value = error
+  if (noticeTimer) clearTimeout(noticeTimer)
+  noticeTimer = setTimeout(() => { message.value = '' }, 4500)
+}
+function errorText(error: unknown) { return error instanceof Error ? error.message : String(error) }
+function listenerPortHint(error: string): string | null {
+  if (!/required listener failed to start|failed to listen on/i.test(error) || !/os error (?:10013|10048)(?![0-9])/i.test(error)) return null
+  const port = error.match(/(?:tcp|udp):[/][/][^ :]+:([0-9]{1,5})/i)?.[1]
+  return (port ? '本机监听端口 ' + port : '本机监听端口') + ' 无法使用（可能被 Windows 保留或被其他程序占用）。请到网络配置修改“本机监听端口”，保存后重新运行网络。'
+}
+async function perform(label: string, action: () => Promise<unknown>) {
+  if (busy.value) return
+  busy.value = label
+  try {
+    await action()
+    await refresh()
+    if (label === '启动网络') beginStartupRefresh()
+    if (label !== '启动网络' || !Object.values(runtime.value).some(info => info.error_msg && listenerPortHint(info.error_msg))) notify(label + '成功')
+  }
+  catch (error) { notify(listenerPortHint(errorText(error)) || errorText(error), true) }
+  finally { busy.value = '' }
+}
+function beginStartupRefresh() {
+  startupRefreshUntil = Date.now() + 5000
+  if (startupTimer) return
+  startupTimer = setInterval(() => {
+    if (Date.now() >= startupRefreshUntil) {
+      clearInterval(startupTimer)
+      startupTimer = undefined
+      return
+    }
+    void refresh()
+  }, 350)
+}
+async function refresh() {
+  if (polling) return
+  polling = true
+  try {
+    const next = await api.snapshot()
+    const now = Date.now()
+    const nextTraffic: Record<string, { down: number; up: number }> = {}
+    const currentPeers = new Map<string, { rx: number; tx: number }>()
+    for (const [instance, info] of Object.entries(next.runtime)) {
+      const list = devices(info).filter(device => !device.local)
+      let rx = 0
+      let tx = 0
+      for (const device of list) {
+        const key = instance + ':' + device.id
+        const previousPeer = sampleByPeer.get(key)
+        if (previousPeer) {
+          rx += Math.max(0, device.rx - previousPeer.rx)
+          tx += Math.max(0, device.tx - previousPeer.tx)
+        }
+        currentPeers.set(key, { rx: device.rx, tx: device.tx })
+      }
+      const previous = lastSample.get(instance)
+      const seconds = previous ? (now - previous) / 1000 : 0
+      nextTraffic[instance] = {
+        down: previous && seconds > 0 ? rx / seconds : 0,
+        up: previous && seconds > 0 ? tx / seconds : 0,
+      }
+      lastSample.set(instance, now)
+    }
+    sampleByPeer.clear()
+    currentPeers.forEach((value, key) => sampleByPeer.set(key, value))
+    for (const key of lastSample.keys()) if (!(key in next.runtime)) lastSample.delete(key)
+    traffic.value = nextTraffic
+    if (next.one_click && !next.runtime[oneClickInstance]) next.one_click = null
+    if (next.one_click) onlineMode.value = next.one_click.mode
+    data.value = next
+    for (const [instance, info] of Object.entries(next.runtime)) {
+      if (instance === oneClickInstance) continue
+      const hint = listenerPortHint(info.error_msg || '')
+      if (hint && shownListenerErrors.get(instance) !== info.error_msg) {
+        shownListenerErrors.set(instance, info.error_msg!)
+        notify(hint, true)
+      } else if (!hint) shownListenerErrors.delete(instance)
+    }
+    for (const instance of shownListenerErrors.keys()) if (instance !== 'resume' && !next.runtime[instance]) shownListenerErrors.delete(instance)
+    const resumeHint = listenerPortHint(next.resume_error || '')
+    if (resumeHint && shownListenerErrors.get('resume') !== next.resume_error) {
+      shownListenerErrors.set('resume', next.resume_error!)
+      notify(resumeHint, true)
+    } else if (!resumeHint) shownListenerErrors.delete('resume')
+    if (!selectedProfile.value || !next.profiles.some(profile => profile.instance_name === selectedProfile.value)) {
+      selectedProfile.value = next.profiles.find(profile => next.runtime[profile.instance_name])?.instance_name || next.profiles[0]?.instance_name || ''
+    }
+  } catch (error) { notify(errorText(error), true) }
+  finally { polling = false }
+}
+onMounted(() => { void refresh(); timer = setInterval(() => { void refresh() }, 2000) })
+onUnmounted(() => { if (timer) clearInterval(timer); if (startupTimer) clearInterval(startupTimer); if (noticeTimer) clearTimeout(noticeTimer) })
+function toggleTheme() {
+  darkMode.value = !darkMode.value
+  localStorage.setItem(themeStorageKey, darkMode.value ? 'dark' : 'light')
+  document.documentElement.dataset.theme = darkMode.value ? 'dark' : 'light'
+}
+
+async function performRoom(label: string, action: () => Promise<unknown>) {
+  if (busy.value) return
+  busy.value = label
+  linkMessage.value = ''
+  try {
+    await action()
+    await refresh()
+    linkMessage.value = label === '创建房间' ? '房间已启动，请将联机码发送给好友。' : label === '加入房间' ? '房间节点已启动，正在发现房主…' : label === '关闭房间' ? '已停止联机房间。' : '已离开联机房间。'
+    linkMessageError.value = false
+    notify(label + '成功')
+  } catch (error) {
+    linkMessage.value = errorText(error)
+    linkMessageError.value = true
+    notify(errorText(error), true)
+  } finally { busy.value = '' }
+}
+
+function go(next: Page) {
+  page.value = next
+  if (next === 'server' && !publicList.value.length) void loadPublic()
+}
+function selectSidebarPage(id: string) { go(id as Page) }
+function profileName(profile: Profile) { return profile.network_label?.trim() || profile.network_name || '未命名网络' }
+function deviceIconKey(instance: string, id: string) { return JSON.stringify([instance, id]) }
+function deviceIconType(instance: string, id: string) { return data.value?.device_icons?.[deviceIconKey(instance, id)] || 'wifi' }
+function editDeviceIcon(instance: string, device: { id: string; hostname: string }) {
+  deviceIconTarget.value = { key: deviceIconKey(instance, device.id), hostname: device.hostname }
+}
+async function selectDeviceIcon(type: string) {
+  const target = deviceIconTarget.value
+  if (!target || !data.value || busy.value) return
+  busy.value = '修改设备图标'
+  try {
+    const icons = { ...data.value.device_icons, [target.key]: type }
+    await api.saveDeviceIcons(icons)
+    data.value.device_icons = icons
+    deviceIconTarget.value = null
+    notify('设备图标已更新')
+  } catch (error) { notify(errorText(error), true) }
+  finally { busy.value = '' }
+}
+function stateOf(instance: string) {
+  const info = runtime.value[instance]
+  if (!info) return '未连接'
+  if (busy.value === '停止网络' && selectedProfile.value === instance) return '正在断开'
+  if (info.error_msg) return '连接异常'
+  return info.running === false ? '连接中' : '运行中'
+}
+function toggleProfileMenu(instance: string) {
+  profileMenuOpen.value = profileMenuOpen.value === instance ? '' : instance
+}
+function selectRoomMode(mode: 'host' | 'guest') {
+  if (oneClickRunning.value || busy.value) return
+  onlineMode.value = mode
+  linkMessage.value = ''
+  linkMessageError.value = false
+}
+async function pasteGuestCode() {
+  try { guestCode.value = (await navigator.clipboard.readText()).trim() }
+  catch { notify('读取剪贴板失败，请直接粘贴联机码', true) }
+}
+function splitLines(value: string) { return value.split(/\r?\n/).map(item => item.trim()).filter(Boolean) }
+async function openEditor(profile?: Profile) {
+  if (profile && runtime.value[profile.instance_name]) { notify('请先停止网络，再编辑配置', true); return }
+  try {
+    draft.value = profile ? structuredClone(toRaw(profile)) : await api.newProfile()
+    copySource.value = ''
+    editTab.value = 'basic'
+    chooseServers.value = false
+    showSecret.value = false
+    fillLines()
+    listenPort.value = portFromListeners(splitLines(lines.value.listen_addresses || ''))
+    listenPortChanged.value = false
+    editorOpen.value = true
+    if (!publicList.value.length) void loadPublic()
+  } catch (error) { notify(errorText(error), true) }
+}
+function fillLines() {
+  if (!draft.value) return
+  lines.value = Object.fromEntries(lineKeys.map(key => [key, Array.isArray(draft.value?.[key]) ? (draft.value[key] as string[]).join('\n') : '']))
+}
+function portFromListeners(addresses: string[]): string {
+  if (addresses.length !== 2) return ''
+  const tcp = addresses.find(address => address.startsWith('tcp://0.0.0.0:'))?.slice('tcp://0.0.0.0:'.length)
+  const udp = addresses.find(address => address.startsWith('udp://0.0.0.0:'))?.slice('udp://0.0.0.0:'.length)
+  return tcp && tcp === udp && /^[0-9]+$/.test(tcp) && Number(tcp) >= 1 && Number(tcp) <= 65535 ? tcp : ''
+}
+function editListenPort(value: string) {
+  listenPort.value = value
+  listenPortChanged.value = true
+  if (/^[0-9]+$/.test(value) && Number(value) >= 1 && Number(value) <= 65535) {
+    const port = String(Number(value))
+    lines.value.listen_addresses = ['tcp://0.0.0.0:' + port, 'udp://0.0.0.0:' + port].join(String.fromCharCode(10))
+  }
+}
+function editListeners(value: string) {
+  lines.value.listen_addresses = value
+  listenPort.value = portFromListeners(splitLines(value))
+  listenPortChanged.value = false
+}
+function copyProfile() {
+  const source = profiles.value.find(profile => profile.instance_name === copySource.value)
+  if (!source || !draft.value) return
+  const id = draft.value.instance_name
+  draft.value = { ...structuredClone(toRaw(source)), instance_name: id }
+  fillLines()
+  listenPort.value = portFromListeners(splitLines(lines.value.listen_addresses || ''))
+  listenPortChanged.value = false
+  notify('已复制配置内容，请检查网络名称与密钥')
+}
+function toggleServer(url: string) {
+  const list = splitLines(lines.value.servers || '')
+  lines.value.servers = (list.includes(url) ? list.filter(item => item !== url) : [...list, url]).join('\n')
+}
+async function saveEditor() {
+  if (!draft.value) return
+  const profile = structuredClone(toRaw(draft.value))
+  profile.network_name = profile.network_name.trim()
+  profile.network_label = profile.network_label.trim()
+  profile.hostname = profile.hostname.trim()
+  lineKeys.forEach(key => { profile[key] = splitLines(lines.value[key] || '') })
+  if (listenPortChanged.value) {
+    if (!/^[0-9]+$/.test(listenPort.value) || Number(listenPort.value) < 1 || Number(listenPort.value) > 65535) {
+      notify('本机监听端口必须为 1 到 65535', true); return
+    }
+    const port = String(Number(listenPort.value))
+    profile.listen_addresses = ['tcp://0.0.0.0:' + port, 'udp://0.0.0.0:' + port]
+  }
+  if (!profile.network_name || !(profile.servers as string[]).length) { notify('请填写网络名称和至少一个入口服务器', true); return }
+  if (!profile.dhcp) {
+    const value = String(profile.ipv4 || '').trim()
+    const parts = value.split('/')
+    const octets = parts[0].split('.').map(Number)
+    if (parts.length > 2 || octets.length !== 4 || octets.some(item => !Number.isInteger(item) || item < 0 || item > 255) ||
+      (parts[1] !== undefined && (!/^\d+$/.test(parts[1]) || +parts[1] < 1 || +parts[1] > 32))) {
+      notify('固定虚拟 IP 格式不正确，例如 10.0.0.2/24', true); return
+    }
+  }
+  if (profile.mtu && (!Number.isInteger(Number(profile.mtu)) || Number(profile.mtu) < 1 || Number(profile.mtu) > 1380)) {
+    notify('MTU 必须为 1 到 1380', true); return
+  }
+  await perform('保存配置', async () => { await api.saveProfile(profile); editorOpen.value = false; selectedProfile.value = profile.instance_name })
+}
+async function removeProfile(profile: Profile) {
+  if (!confirm('确定删除“' + profileName(profile) + '”吗？')) return
+  await perform('删除配置', () => api.deleteProfile(profile.instance_name))
+}
+function exportProfile(profile: Profile) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(profile, null, 2)], { type: 'application/json' }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = (profile.network_name || 'kotier-network') + '.json'
+  link.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+async function importFile(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (file) await perform('导入配置', async () => api.importProfile(await file.text()))
+}
+async function loadPublic() {
+  if (publicLoading.value) return
+  publicLoading.value = true
+  publicError.value = ''
+  try {
+    publicList.value = await api.publicNodes()
+    if (!publicList.value.some(node => node.id === selectedPublicId.value)) selectedPublicId.value = publicList.value[0]?.id ?? null
+  }
+  catch (error) { publicError.value = errorText(error) }
+  finally { publicLoading.value = false }
+}
+async function addToProfile(url: string) {
+  const source = currentProfile.value
+  if (!source) { notify('请先选择网络配置', true); return }
+  if (runtime.value[source.instance_name]) { notify('请先停止所选网络，再修改入口服务器', true); return }
+  if (source.servers.includes(url)) { notify('该节点已经在配置里'); return }
+  await perform('加入配置', () => api.saveProfile({ ...source, servers: [...source.servers, url] }))
+}
+async function addSelectedPublicNode() {
+  if (!selectedPublicNode.value) { notify('请先选择一个社区公共节点', true); return }
+  await addToProfile(selectedPublicNode.value.url)
+}
+async function favoriteSelectedPublicNode() {
+  const node = selectedPublicNode.value
+  if (!node) { notify('请先选择一个社区公共节点', true); return }
+  await addFavorite({ name: node.description, url: node.url })
+}
+async function addFavorite(node?: { name: string; url: string }) {
+  const name = (node?.name || favoriteName.value).trim()
+  const url = (node?.url || favoriteUrl.value).trim()
+  if (!url.includes('://')) { notify('服务器地址需要包含协议，例如 tcp://', true); return }
+  if (favorites.value.some(item => item.url === url)) { notify('该服务器已收藏'); return }
+  await perform('收藏节点', () => api.saveFavorites([...favorites.value, { name: name || url, url }]))
+  if (!node) { favoriteName.value = ''; favoriteUrl.value = '' }
+}
+async function removeFavorite(item: Favorite) {
+  await perform('移除收藏', () => api.saveFavorites(favorites.value.filter(entry => entry.url !== item.url)))
+  if (selectedFavoriteUrl.value === item.url) selectedFavoriteUrl.value = ''
+}
+async function copy(value: string) {
+  try { await navigator.clipboard.writeText(value); notify('已复制到剪贴板') }
+  catch { notify('复制失败，请检查剪贴板权限', true) }
+}
+async function shareAddress() {
+  const address = directAddress.value
+  if (address === '--') return
+  try {
+    if (navigator.share) { await navigator.share({ title: 'Kotier 本机直连地址', text: address }); notify('已打开系统分享') }
+    else await copy(address)
+  } catch (error) {
+    if (error instanceof Error && error.name !== 'AbortError') notify(errorText(error), true)
+  }
+}
+async function toggleDirectIpMode() {
+  const profile = currentProfile.value
+  if (!profile || directAddress.value === '--') return
+  const ip = directAddress.value
+  const restoreDhcp = profile.dhcp === false
+  const updated = { ...profile, dhcp: restoreDhcp, ipv4: restoreDhcp ? '' : ip }
+  await perform(restoreDhcp ? '恢复 DHCP' : '固定虚拟 IP', async () => {
+    await api.saveProfile(updated)
+    selectedProfile.value = updated.instance_name
+  })
+  if (!messageError.value) notify(restoreDhcp ? '已恢复 DHCP 自动分配，下次启动生效' : `已固定 ${ip}，下次启动生效`)
+}
+async function toggleAutostart() {
+  if (!data.value) return
+  await perform(data.value.autostart ? '关闭开机启动' : '启用开机启动', () => api.setAutostart(!data.value!.autostart))
+}
+async function toggleAutoReconnect() {
+  if (!data.value) return
+  await perform(data.value.auto_reconnect ? '关闭自动回连' : '启用自动回连', () => api.setAutoReconnect(!data.value!.auto_reconnect))
+}
+async function exitApp() {
+  if (busy.value) return
+  try { await api.exitApp() }
+  catch (error) { notify(errorText(error), true) }
+}
+async function checkForUpdates() {
+  if (updateChecking.value) return
+  updateChecking.value = true
+  updateInfo.value = null
+  updateDownloaded.value = false
+  updateStatus.value = '正在检查 GitHub Releases…'
+  try {
+    const update = await api.checkDesktopUpdate()
+    if (!update) { updateStatus.value = `GitHub 没有较新的 Windows 安装版（当前 ${appVersion}）。`; return }
+    updateInfo.value = update
+    updateStatus.value = `发现新版本 ${update.version}（当前 ${appVersion}），可从 GitHub 下载。`
+  } catch (error) { updateStatus.value = `检查失败：${errorText(error)}` }
+  finally { updateChecking.value = false }
+}
+async function downloadUpdate() {
+  if (!updateInfo.value || updateDownloading.value) return
+  updateDownloading.value = true
+  updateStatus.value = `正在从 GitHub 下载 ${updateInfo.value.version}…`
+  try {
+    const size = await api.downloadDesktopUpdate(updateInfo.value.version)
+    updateDownloaded.value = true
+    updateStatus.value = `下载并校验完成（${(size / 1024 / 1024).toFixed(1)} MB），可以安装 ${updateInfo.value.version}。`
+  } catch (error) { updateStatus.value = `下载失败：${errorText(error)}` }
+  finally { updateDownloading.value = false }
+}
+async function installUpdate() {
+  if (!updateInfo.value || !updateDownloaded.value || updateInstalling.value) return
+  updateInstalling.value = true
+  updateStatus.value = `正在启动 ${updateInfo.value.version} 安装程序，Kotier 随后会关闭。`
+  try { await api.installDesktopUpdate(updateInfo.value.version) }
+  catch (error) { updateInstalling.value = false; updateStatus.value = `启动安装失败：${errorText(error)}` }
+}
+async function openCommunityStatus() {
+  try { await api.openCommunityStatus() }
+  catch (error) { notify(errorText(error), true) }
+}
+</script>
+
+<template>
+  <div class="shell" :class="{ 'theme-dark': darkMode }" @contextmenu.prevent.stop>
+    <CurveSidebar class="kotier-sidebar" :style="sidebarColors" :items="sidebarItems" :active-id="page" side="right" aria-label="主导航" @update:active-id="selectSidebarPage">
+      <template #brand><div class="brand"><img src="/kotier-brand.svg" alt="Kotier" /></div></template>
+      <template #icon="{ item }"><span class="nav-icon" :style="{ '--nav-icon': 'url(' + pages.find(pageItem => pageItem.id === item.id)?.icon + ')' }" aria-hidden="true"></span></template>
+      <template #foot><div class="sidebar-bottom"><span>版本 {{ appVersion }}</span><button class="sidebar-exit" :disabled="!!busy || !api.isDesktop" @click="exitApp">退出程序</button></div></template>
+    <input ref="importInput" class="visually-hidden" type="file" accept=".json,.toml" @change="importFile" />
+
+    <main class="main">
+      <div class="scroll-area">
+        <div class="page-heading"><div class="page-title-wrap"><h1>{{ selectedPage.name }}</h1><p v-if="page !== 'network'">{{ selectedPage.description }}</p></div>
+          <div v-if="page === 'network'" class="core-state" :class="{ unavailable: !data?.core_available }"><CheckCircle2 v-if="data?.core_available" :size="14" /><Activity v-else :size="14" /><span>{{ data?.core_available ? '核心已就绪' : api.isDesktop ? '核心不可用' : '浏览器界面预览' }}</span></div>
+          <button v-if="page === 'network'" class="button primary heading-add" @click="openEditor()"><Plus :size="16" />添加网络</button>
+          <button v-if="page === 'server'" class="button secondary" :disabled="publicLoading" @click="loadPublic()"><RefreshCw :size="15" :class="{ spinning: publicLoading }" />{{ publicLoading ? '正在刷新…' : '刷新公共节点' }}</button>
+        </div>
+
+        <template v-if="page === 'network'">
+          <div v-if="data?.resume_error" class="resume-error" role="alert"><strong>网络恢复失败</strong><span>{{ data.resume_error }}</span><span>请检查网络配置后重试。</span></div>
+          <section class="metrics-grid" aria-label="网络实时指标">
+            <article class="metric-card"><span>延迟</span><strong>{{ aggregateLatency ? aggregateLatency + ' ms' : '--' }}</strong></article>
+            <article class="metric-card"><span>下载速率</span><strong>{{ runningCount ? formatSpeed(aggregateTraffic.down) : '--' }}</strong></article>
+            <article class="metric-card"><span>上传速率</span><strong>{{ runningCount ? formatSpeed(aggregateTraffic.up) : '--' }}</strong></article>
+          </section>
+          <section class="network-summary-grid">
+            <article class="legacy-card direct-card">
+              <h2>本机直连地址</h2>
+              <p v-if="!currentProfile || directAddress === '--' || !runtime[selectedProfile]" class="direct-hint">{{ !currentProfile ? '先选择一个网络配置。' : runtime[selectedProfile] ? '网络运行中，等待 EasyTier 分配虚拟 IP。' : currentProfile.dhcp ? '该网络尚未运行，启动后显示由 EasyTier 分配的实际虚拟 IP。' : '当前固定地址会在下次启动时生效。' }}</p>
+              <div class="direct-row"><strong class="mono direct-ip">{{ directAddress }}</strong><span v-if="directHostname" class="direct-host">设备：{{ directHostname }}</span>
+                <div class="direct-actions"><button class="button secondary" :disabled="!directActionsEnabled" @click="copy(directAddress)"><Copy :size="15" />复制 IP</button><button class="button secondary" :disabled="!directActionsEnabled" @click="shareAddress()"><Share2 :size="15" />分享 IP</button><button class="button inline-action" :disabled="!directActionsEnabled" @click="toggleDirectIpMode()"> <component :is="currentProfile?.dhcp === false ? RotateCcw : Pin" :size="15" />{{ directIpModeText }}</button></div>
+              </div>
+            </article>
+            <article class="legacy-card quick-card"><h2>配置设置</h2><div class="quick-actions">
+              <button class="quick-action" aria-label="网络配置" @click="currentProfile ? openEditor(currentProfile) : openEditor()"><span class="quick-action-icon"><Wifi :size="26" :stroke-width="2.2" aria-hidden="true" /></span><span class="quick-action-label">网络配置</span></button>
+              <button class="quick-action" aria-label="节点管理" @click="go('server')"><span class="quick-action-icon"><Server :size="26" :stroke-width="2.2" aria-hidden="true" /></span><span class="quick-action-label">节点管理</span></button>
+              <button class="quick-action" aria-label="导入配置" @click="importInput?.click()"><span class="quick-action-icon"><FileUp :size="26" :stroke-width="2.2" aria-hidden="true" /></span><span class="quick-action-label">导入配置</span></button>
+            </div></article>
+          </section>
+          <section class="legacy-card profile-card"><div class="profile-card-head"><h2>节点列表</h2><button class="button inline-action" @click="openEditor()"><Plus :size="15" />添加节点</button></div>
+            <div v-if="!profiles.length" class="profile-empty"><strong>还没有网络配置</strong><p>添加一个网络，或导入已有配置。</p><div class="empty-actions"><button class="button primary" @click="openEditor()"><Plus :size="15" />添加网络</button><button class="button secondary" @click="importInput?.click()"><FileInput :size="15" />导入配置</button></div></div>
+            <div v-else class="legacy-profile-list"><article v-for="profile in profiles" :key="profile.instance_name" class="legacy-profile" :class="{ selected: selectedProfile === profile.instance_name, running: runtime[profile.instance_name] }" @click="selectedProfile = profile.instance_name">
+              <div class="profile-main"><button class="profile-symbol device-icon-button" :aria-label="'修改 ' + profile.hostname + ' 的设备图标'" title="修改图标" @click.stop="editDeviceIcon(profile.instance_name, { id: profile.hostname, hostname: profile.hostname })"><DeviceIcon :type="deviceIconType(profile.instance_name, profile.hostname)" :dark="darkMode" :size="19" /><Pencil class="device-icon-edit" :size="10" /></button><div class="profile-details"><strong>{{ profileName(profile) }}</strong><span>网络：{{ profile.network_name }}</span></div>
+                <span class="state-pill" :class="{ connected: runtime[profile.instance_name] }"><i class="status-light" :class="{ off: !runtime[profile.instance_name] }"></i>{{ stateOf(profile.instance_name) }}</span>
+                <div class="profile-menu-wrap"><button class="profile-menu-button" :aria-label="profileName(profile) + ' 的更多操作'" :aria-expanded="profileMenuOpen === profile.instance_name" @click.stop="toggleProfileMenu(profile.instance_name)"><EllipsisVertical :size="20" /></button><div v-if="profileMenuOpen === profile.instance_name" class="profile-menu" @click.stop><button @click="openEditor(profile); profileMenuOpen = ''"><Pencil :size="15" />编辑配置</button><button @click="exportProfile(profile); profileMenuOpen = ''"><Share2 :size="15" />导出配置</button><button class="danger" :disabled="!!runtime[profile.instance_name]" @click="removeProfile(profile); profileMenuOpen = ''"><Trash2 :size="15" />删除配置</button></div></div>
+                <button class="profile-toggle" :class="{ on: !!runtime[profile.instance_name] }" role="switch" :aria-checked="!!runtime[profile.instance_name]" :aria-label="(runtime[profile.instance_name] ? '停止 ' : '连接 ') + profileName(profile)" :disabled="!!busy" @click.stop="perform(runtime[profile.instance_name] ? '停止网络' : '启动网络', () => runtime[profile.instance_name] ? api.stopProfile(profile.instance_name) : api.startProfile(profile.instance_name))"><i></i></button>
+              </div>
+              <div v-if="runtime[profile.instance_name]" class="profile-devices"><div v-for="device in devices(runtime[profile.instance_name])" :key="device.id" class="profile-device"><button class="device-icon-button" :aria-label="'修改 ' + device.hostname + ' 的设备图标'" title="修改图标" @click.stop="editDeviceIcon(profile.instance_name, device)"><DeviceIcon :type="deviceIconType(profile.instance_name, device.id)" :dark="darkMode" :size="18" /><Pencil class="device-icon-edit" :size="10" /></button><strong>{{ device.hostname }}</strong><span>{{ device.local ? '本机' : device.connection === 'direct' ? '直连' : device.connection === 'relay' ? '中继' : '服务器节点' }}</span><code>{{ device.ip }}</code><span class="peer-latency">{{ device.latency ? device.latency + ' ms' : '' }}</span><button class="mini-button copy-peer" :disabled="device.ip === '--'" @click.stop="copy(device.ip)"><Copy :size="12" />复制 IP</button></div></div>
+            </article></div>
+            <div v-if="profiles.length" class="profile-footer"><span>共 {{ profiles.length }} 个网络配置</span><div class="profile-footer-actions"><button class="mini-button" @click="importInput?.click()"><FileInput :size="13" />导入配置</button><button class="mini-button" :disabled="!currentProfile" @click="currentProfile && exportProfile(currentProfile)"><Share2 :size="13" />导出配置</button></div></div>
+          </section>
+          <section v-if="currentProfile" class="mobile-profile-actions"><button class="mini-button" @click="exportProfile(currentProfile)">导出当前配置</button><button class="mini-button" @click="openEditor(currentProfile)">编辑当前配置</button></section>
+          <section class="section-panel legacy-devices-panel"><div class="section-head"><div><h2>内网设备 <span class="count">{{ selectedDevices.length }}</span></h2><p>{{ currentProfile ? profileName(currentProfile) : '选择网络后查看设备' }} · 启动后快速更新</p></div></div>
+            <div v-if="!runtime[selectedProfile]" class="empty compact"><strong>网络尚未运行</strong><p>连接后会显示本机和同一内网的设备。</p></div><div v-else-if="!selectedDevices.length" class="empty compact"><strong>正在发现设备</strong><p>请检查入口服务器、网络名称和密钥。</p></div><div v-else class="device-list"><div v-for="device in selectedDevices" :key="device.id" class="device-row"><button class="device-mark device-icon-button" :aria-label="'修改 ' + device.hostname + ' 的设备图标'" title="修改图标" @click="editDeviceIcon(selectedProfile, device)"><DeviceIcon :type="deviceIconType(selectedProfile, device.id)" :dark="darkMode" :size="18" /><Pencil class="device-icon-edit" :size="10" /></button><div class="device-name"><strong>{{ device.hostname }}</strong><span>{{ device.local ? '本机设备' : device.connection === 'direct' ? '直连' : device.connection === 'relay' ? '中继' : '服务器节点' }}</span></div><span class="mono device-ip">{{ device.ip }}</span><span class="device-latency">{{ device.local ? '本机' : device.latency ? device.latency + ' ms' : '--' }}</span><button class="mini-button" :disabled="device.ip === '--'" @click="copy(device.ip)"><Copy :size="12" />复制 IP</button></div></div>
+          </section>
+        </template>
+
+        <template v-else-if="page === 'online'">
+          <section class="section-panel online-page">
+            <div class="mode-switch" role="group" aria-label="联机模式">
+              <button :class="{ active: onlineMode === 'host' }" :disabled="oneClickRunning || !!busy" @click="selectRoomMode('host')"><Wifi :size="17" />创建网络（房主）</button>
+              <button :class="{ active: onlineMode === 'guest' }" :disabled="oneClickRunning || !!busy" @click="selectRoomMode('guest')"><Network :size="17" />加入网络（房客）</button>
+            </div>
+
+            <div v-if="onlineMode === 'host'" class="room-flow">
+              <section class="room-card">
+                <div class="room-heading"><Wifi :size="23" /><div><h2>创建联机房间</h2><p>生成联机码，让好友从 Kotier App 或桌面端加入。</p></div></div>
+                <div class="code-box"><span>你的联机码</span><strong class="mono">{{ oneClickCode?.mode === 'host' && oneClickRunning ? oneClickCode.code : '启动房间后生成联机码' }}</strong><button class="mini-button" :disabled="!oneClickCode || oneClickCode.mode !== 'host' || !oneClickRunning" @click="oneClickCode && copy(oneClickCode.code)"><Copy :size="15" />复制</button></div>
+                <p class="room-network-hint">网络号：{{ oneClickCode?.mode === 'host' && oneClickRunning ? oneClickCode.network : '主持成功后显示' }}</p>
+              </section>
+              <section class="room-status-card">
+                <div class="room-status-copy"><span class="status-light" :class="{ off: !oneClickRunning || !!roomRuntimeError }"></span><div><strong>{{ roomStatusText }}</strong><span>虚拟 IP：{{ onlineMode === 'host' && oneClickRunning ? roomLocalIp : '等待启动' }}</span></div></div>
+                <div class="room-peer-count"><span>在线设备</span><strong>{{ oneClickRunning && onlineMode === 'host' ? roomPeerCount : 0 }}</strong></div>
+              </section>
+              <div class="room-actions"><button class="button primary" :disabled="!!busy || !!(runningCount && !oneClickRunning) || (oneClickRunning && oneClickCode?.mode !== 'host')" @click="performRoom(oneClickRunning ? '关闭房间' : '创建房间', () => oneClickRunning ? api.stopOneClick() : api.startOneClick('host'))"><Power :size="16" />{{ oneClickRunning && oneClickCode?.mode === 'host' ? '停止房间' : '启动房间' }}</button><span v-if="linkMessage" class="room-message" :class="{ error: linkMessageError }">{{ linkMessage }}</span></div>
+            </div>
+
+            <div v-else class="room-flow">
+              <section class="room-card">
+                <div class="room-heading"><Network :size="23" /><div><h2>加入联机房间</h2><p>粘贴房主分享的联机码，连接后可以和房间内设备互通。</p></div></div>
+                <label class="field room-code-field"><span>联机码</span><div class="input-with-action"><input v-model="guestCode" placeholder="XXXX-XXXX-XXXX-XXXXX-XXXXX-XXX" :disabled="oneClickRunning" /><button class="mini-button" :disabled="oneClickRunning" @click="pasteGuestCode"><Clipboard :size="15" />粘贴</button></div></label>
+                <p class="room-inline-status" :class="{ error: linkMessageError || !!roomRuntimeError }">{{ roomRuntimeError || linkMessage || (oneClickRunning && oneClickCode?.mode === 'guest' ? '已加入房间：' + oneClickCode.network : '尚未加入联机房间') }}</p>
+              </section>
+              <section class="room-status-card guest-status-card"><div class="guest-ip"><span>本机 IP</span><strong class="mono">{{ oneClickRunning && onlineMode === 'guest' ? roomLocalIp : '--' }}</strong></div><div class="guest-ip"><span>房主 IP</span><strong class="mono">{{ oneClickRunning && onlineMode === 'guest' ? roomHostIp : '--' }}</strong></div></section>
+              <div class="room-actions"><button class="button primary" :disabled="!!busy || !!(runningCount && !oneClickRunning) || (oneClickRunning && oneClickCode?.mode !== 'guest') || (!oneClickRunning && !guestCode.trim())" @click="performRoom(oneClickRunning ? '离开房间' : '加入房间', () => oneClickRunning ? api.stopOneClick() : api.startOneClick('guest', guestCode.trim()))"><Power :size="16" />{{ oneClickRunning && oneClickCode?.mode === 'guest' ? '离开房间' : '加入网络' }}</button><span v-if="linkMessage && !roomRuntimeError" class="room-message">{{ linkMessage }}</span></div>
+            </div>
+          </section>
+
+          <section v-if="onlineMode === 'guest'" class="section-panel room-members"><div class="section-head"><div><h2>当前网络在线设备 <span class="count">{{ allDevices.length }}</span></h2><p>各网络实例从 EasyTier 核心实时更新。</p></div></div>
+            <div v-if="!allDevices.length" class="empty compact"><strong>暂无在线设备</strong><p>加入房间后，设备会显示在这里。</p></div><div v-else class="device-list"><div v-for="device in allDevices" :key="device.network + device.id" class="device-row"><button class="device-mark device-icon-button" :aria-label="'修改 ' + device.hostname + ' 的设备图标'" title="修改图标" @click="editDeviceIcon(device.instance, device)"><DeviceIcon :type="deviceIconType(device.instance, device.id)" :dark="darkMode" :size="18" /><Pencil class="device-icon-edit" :size="10" /></button><div class="device-name"><strong>{{ device.hostname }}</strong><span>{{ device.network }}</span></div><span class="mono device-ip">{{ device.ip }}</span><span class="device-latency">{{ device.local ? '本机' : device.latency ? device.latency + ' ms' : '--' }}</span><button class="mini-button" :disabled="device.ip === '--'" @click="copy(device.ip)">复制 IP</button></div></div>
+          </section>
+        </template>
+
+        <template v-else-if="page === 'server'">
+          <section class="section-panel server-panel"><div class="section-head server-head"><div><h2>社区公共节点，由“刚刚”提供 <span class="count">{{ publicList.length }}</span></h2><p>选择节点后可复制地址、加入当前网络配置或收藏。</p><a class="community-status-link" :href="communityStatusUrl" target="_blank" rel="noopener noreferrer" @click.prevent="openCommunityStatus">easytier公共社区节点 <Share2 :size="14" /></a></div></div>
+            <div v-if="publicLoading" class="empty compact">正在加载社区节点…</div><div v-else-if="publicError" class="empty compact"><strong>加载失败</strong><p>{{ publicError }}</p><button class="button secondary" @click="loadPublic()">重试</button></div><div v-else-if="!publicList.length" class="empty compact"><strong>暂无公共节点</strong><p>{{ api.isDesktop ? '点击刷新加载社区节点。' : '在 Tauri 窗口中加载实时公共节点。' }}</p></div>
+            <div v-else class="public-list selectable-list"><button v-for="node in publicList" :key="node.id" class="public-row selectable-row" :class="{ selected: selectedPublicId === node.id }" @click="selectedPublicId = node.id"><span class="node-dot" :class="{ online: node.status === 1 }"></span><div class="public-info"><strong>{{ node.description }}</strong><span class="mono">{{ node.url }}</span></div><div class="public-meta"><span>{{ node.group }}</span><strong>{{ node.status == null ? '状态未知' : node.status === 1 ? '在线' : '离线' }} · {{ node.ping == null ? '--' : node.ping + ' ms' }}</strong></div></button></div>
+            <div class="list-actions"><span>{{ selectedPublicNode ? '已选：' + selectedPublicNode.description : '请选择一个社区公共节点' }}{{ currentProfile ? ' · 目标配置：' + profileName(currentProfile) : '' }}</span><div class="row-actions"><button class="button secondary" :disabled="!selectedPublicNode" @click="selectedPublicNode && copy(selectedPublicNode.url)"><Copy :size="15" />复制地址</button><button class="button primary" :disabled="!selectedPublicNode || !selectedProfile || !!busy" @click="addSelectedPublicNode"><Plus :size="15" />加入选中配置</button><button class="button secondary" :disabled="!selectedPublicNode || !!busy" @click="favoriteSelectedPublicNode"><Pin :size="15" />收藏节点</button></div></div>
+          </section>
+
+          <section class="section-panel server-panel"><div class="section-head"><div><h2>服务器收藏 <span class="count">{{ favorites.length }}</span></h2><p>管理常用入口服务器；双击地址即可复制。</p></div><button class="button primary" @click="favoriteEditorOpen = !favoriteEditorOpen"><Plus :size="15" />{{ favoriteEditorOpen ? '收起表单' : '添加服务器' }}</button></div>
+            <form v-if="favoriteEditorOpen" class="favorite-form" @submit.prevent="addFavorite()"><label class="field"><span>名称</span><input v-model="favoriteName" placeholder="例如：家用入口" /></label><label class="field grow"><span>服务器地址</span><input v-model="favoriteUrl" placeholder="tcp://example.com:11010" /></label><button class="button primary" type="submit"><Plus :size="15" />保存收藏</button></form>
+            <div v-if="!favorites.length" class="empty compact">还没有收藏的服务器。</div><div v-else class="favorite-list selectable-list"><button v-for="item in favorites" :key="item.url" class="favorite-row selectable-row" :class="{ selected: selectedFavoriteUrl === item.url }" @click="selectedFavoriteUrl = item.url" @dblclick="copy(item.url)"><span class="favorite-mark">★</span><div class="favorite-info"><strong>{{ item.name }}</strong><span class="mono">{{ item.url }}</span></div></button></div>
+            <div v-if="favorites.length" class="list-actions"><span>{{ selectedFavorite ? '已选：' + selectedFavorite.name : '请选择一个收藏服务器' }}</span><div class="row-actions"><button class="button secondary" :disabled="!selectedFavorite" @click="selectedFavorite && copy(selectedFavorite.url)"><Copy :size="15" />复制地址</button><button class="button secondary" :disabled="!selectedFavorite || !selectedProfile || !!busy" @click="selectedFavorite && addToProfile(selectedFavorite.url)"><Plus :size="15" />加入选中配置</button><button class="button secondary danger" :disabled="!selectedFavorite || !!busy" @click="selectedFavorite && removeFavorite(selectedFavorite)"><Trash2 :size="15" />删除选中</button></div></div>
+          </section>
+        </template>
+
+        <template v-else><section class="section-panel setting-panel settings-card"><h2>设置</h2><div class="setting-row theme-row"><div><strong>外观</strong><p>切换界面主题；深色模式采用纯黑背景和深蓝灰模块。</p></div><label class="check-row"><input type="checkbox" :checked="darkMode" @change="toggleTheme" /><span>{{ darkMode ? '深色模式' : '浅色模式' }}</span></label></div><div class="setting-row version-row"><div><strong>版本</strong></div><span class="version-tag">{{ appVersion }}</span></div><p class="settings-description">使用 EasyTier Rust FFI 核心。网络配置与 Android 端的 JSON 字段兼容；Windows 由 EasyTier 核心管理 TUN。</p>
+          <div class="setting-row update-row"><div><strong>检测更新</strong><p role="status">{{ updateStatus }}</p></div><div class="update-actions"><button v-if="updateInfo && !updateDownloaded" class="button secondary" :disabled="updateDownloading" @click="downloadUpdate"><RefreshCw v-if="updateDownloading" :size="15" class="spinning" /><FileDown v-else :size="15" />{{ updateDownloading ? '正在下载…' : '下载更新' }}</button><button v-if="updateDownloaded" class="button primary" :disabled="updateInstalling" @click="installUpdate"><Download v-if="!updateInstalling" :size="15" />{{ updateInstalling ? '正在启动安装…' : '安装并重启' }}</button><button class="button secondary" :disabled="updateChecking || updateDownloading || updateInstalling" @click="checkForUpdates"><RefreshCw :size="15" :class="{ spinning: updateChecking }" />{{ updateChecking ? '正在检查…' : '检测更新' }}</button></div></div>
+          <div class="setting-row setting-path"><div><strong>配置目录</strong><p>{{ data?.data_directory || '浏览器预览不会读取本机配置' }}</p></div><button class="button secondary" @click="perform('打开配置目录', api.openConfigDir)">打开配置目录</button></div><div class="setting-row autostart-row"><div><strong>开机启动</strong><p>登录 Windows 后打开 Kotier。</p></div><label class="check-row"><input type="checkbox" :checked="!!data?.autostart" :disabled="!!busy" @change="toggleAutostart()" />开机启动</label></div><div class="setting-row autostart-row"><div><strong>自动回连</strong><p>登录后恢复上次主动连接的网络；手动断开后不再恢复。使用虚拟网卡时可能需要允许 Windows 管理员提示。</p></div><label class="check-row"><input type="checkbox" :checked="!!data?.auto_reconnect" :disabled="!!busy || !data?.autostart" @change="toggleAutoReconnect()" />自动回连</label></div><p class="settings-footnote">网络运行期间断线时，EasyTier 核心会尝试重连。</p><div class="setting-row site-row"><div><strong>项目网站</strong></div><button class="button link-action" @click="api.openProjectSite()">打开项目网站<Share2 :size="15" /></button></div></section>
+          <section class="about-card" aria-labelledby="about-title"><img class="about-logo" src="/app-logo.png" alt="Kotier 应用图标" /><h2 id="about-title">Kotier</h2><div class="about-description"><span>Kiss 流过万重墙，</span><span>One 坐标连线长。</span><span>Tunnel 凿穿千门锁，</span><span>Inside 灯火不熄光。</span><span>Every 端口皆相认，</span><span>Road 通向咫尺旁。</span></div><div class="about-project"><strong>GitHub 项目地址</strong><a href="https://github.com/wottyup/kotier" @click.prevent="api.openProjectRepository()">https://github.com/wottyup/kotier</a></div></section>
+        </template>
+      </div>
+    </main>
+    </CurveSidebar>
+    <div v-if="message" class="toast" :class="{ error: messageError }" role="status">{{ message }}</div>
+
+    <div v-if="deviceIconTarget" class="modal-backdrop" @click.self="deviceIconTarget = null"><div class="device-icon-dialog" role="dialog" aria-modal="true" :aria-label="'修改 ' + deviceIconTarget.hostname + ' 的设备图标'"><div class="device-icon-dialog-head"><div><h2>修改设备图标</h2><p>{{ deviceIconTarget.hostname }}</p></div><button class="close-button" aria-label="关闭" @click="deviceIconTarget = null">×</button></div><div class="device-icon-options"><button v-for="option in deviceIconOptions" :key="option.type" class="device-icon-option" :class="{ selected: data?.device_icons?.[deviceIconTarget.key] === option.type || (!data?.device_icons?.[deviceIconTarget.key] && option.type === 'wifi') }" :disabled="!!busy" @click="selectDeviceIcon(option.type)"><span class="device-icon-preview"><DeviceIcon :type="option.type" :dark="darkMode" :size="26" /></span><span>{{ option.label }}</span></button></div></div></div>
+    <div v-if="editorOpen && draft" class="modal-backdrop" @click.self="editorOpen = false"><div class="editor" role="dialog" aria-modal="true" aria-label="网络配置"><header class="editor-head"><div><div class="section-kicker">NETWORK CONFIGURATION</div><h2>{{ profiles.some(item => item.instance_name === draft?.instance_name) ? '编辑网络配置' : '添加网络配置' }}</h2><p>设置网络身份、入口节点和连接选项。</p></div><button class="close-button" aria-label="关闭" @click="editorOpen = false">×</button></header>
+        <div v-if="!profiles.some(item => item.instance_name === draft?.instance_name) && profiles.length" class="copy-strip"><span>从已有配置复制</span><StyledSelect v-model="copySource" :options="profileOptions" placeholder="选择网络配置" label="选择要复制的网络配置"/><button class="button secondary" :disabled="!copySource" @click="copyProfile()">复制配置</button></div>
+        <div class="editor-tabs"><button :class="{ active: editTab === 'basic' }" @click="editTab = 'basic'">基础信息</button><button :class="{ active: editTab === 'route' }" @click="editTab = 'route'">路由与地址</button><button :class="{ active: editTab === 'advanced' }" @click="editTab = 'advanced'">高级网络</button></div>
+        <div class="editor-body"><template v-if="editTab === 'basic'"><div class="editor-section"><h3>网络标识</h3><p>名称和密钥必须与同一网络的设备一致。</p><div class="form-grid"><label class="field"><span>配置名称</span><input v-model="draft.network_label" placeholder="我的内网" /></label><label class="field"><span>本机设备名称</span><input v-model="draft.hostname" placeholder="这台电脑的名称" /></label><label class="field"><span>网络名称</span><input v-model="draft.network_name" placeholder="网络名称" /></label><label class="field"><span>网络密钥</span><span class="secret-wrap"><input v-model="draft.network_secret" :type="showSecret ? 'text' : 'password'" placeholder="网络密钥" /><button type="button" @click="showSecret = !showSecret">{{ showSecret ? '隐藏' : '显示' }}</button></span></label></div></div>
+            <div class="editor-section"><div class="editor-section-head"><div><h3>入口服务器</h3><p>每行一个地址，也可以选择已有收藏或公共节点。</p></div><button class="button secondary" @click="chooseServers = !chooseServers">{{ chooseServers ? '收起节点' : '选择已有节点' }}</button></div><div v-if="chooseServers" class="server-picker"><label v-for="item in selectableServers" :key="item.url" class="pick-row"><input type="checkbox" :checked="splitLines(lines.servers || '').includes(item.url)" @change="toggleServer(item.url)" /><span><strong>{{ item.name }}</strong><small>{{ item.url }}</small></span></label><div v-if="!selectableServers.length" class="helper">暂无收藏或已加载的社区节点。</div></div><textarea v-model="lines.servers" rows="3" placeholder="tcp://example.com:11010"></textarea></div>
+            <div class="editor-section"><h3>虚拟 IP 与本机端口</h3><label class="check-row"><input v-model="draft.dhcp" type="checkbox" />自动分配虚拟 IP</label><div class="form-grid"><label class="field"><span>固定虚拟 IP</span><input v-model="draft.ipv4" :disabled="draft.dhcp" placeholder="10.0.0.2/24" /></label><label class="field"><span>本机监听端口（TCP/UDP）</span><input :value="listenPort" type="text" inputmode="numeric" pattern="[0-9]*" placeholder="例如 11010" @input="editListenPort(($event.target as HTMLInputElement).value)" /></label></div></div></template>
+          <template v-else-if="editTab === 'route'"><div class="editor-section"><h3>路由与网络范围</h3><p>多个地址分行填写，原有配置的其他字段会保留。</p><div class="form-grid"><label class="field"><span>自定义路由</span><textarea v-model="lines.custom_routes" rows="4"></textarea></label><label class="field"><span>退出节点</span><textarea v-model="lines.exit_nodes" rows="4"></textarea></label><label class="field"><span>子网代理（CIDR -&gt; 映射 CIDR）</span><textarea v-model="lines.proxy_networks" rows="4"></textarea></label><label class="field"><span>网络白名单</span><textarea v-model="lines.foreign_network_whitelist" rows="4"></textarea></label></div><label class="check-row"><input v-model="draft.foreign_network_whitelist_enabled" type="checkbox" />仅允许白名单中的网络</label></div></template>
+          <template v-else><div class="editor-section"><h3>原始监听地址</h3><p>特殊配置可逐行编辑；修改此处会同步本机监听端口。</p><textarea :value="lines.listen_addresses" rows="2" @input="editListeners(($event.target as HTMLTextAreaElement).value)"></textarea></div><div class="editor-section"><h3>传输参数</h3><p>通常保持默认值即可。</p><div class="form-grid"><label class="field"><span>MTU</span><input v-model.number="draft.mtu" type="number" min="1" max="1380" placeholder="默认" /></label><label class="field"><span>TUN 设备名称</span><input v-model="draft.dev_name" placeholder="默认" /></label><label class="field"><span>默认协议</span><StyledSelect v-model="protocolSelection" :options="protocolOptions" label="选择默认协议"/></label><label class="field"><span>加密算法</span><StyledSelect v-model="encryptionSelection" :options="encryptionOptions" label="选择加密算法"/></label></div></div><div class="editor-section"><h3>连接与中继</h3><div class="flag-grid"><label v-for="[key, title] in generalFlags" :key="key" class="check-row"><input v-model="draft[key]" type="checkbox" />{{ title }}</label></div></div><div class="editor-section"><h3>P2P 与系统网络</h3><div class="flag-grid"><label v-for="[key, title] in p2pFlags" :key="key" class="check-row"><input v-model="draft[key]" type="checkbox" />{{ title }}</label></div></div></template>
+        </div><footer class="editor-foot"><button class="button tertiary" @click="editorOpen = false">取消</button><button class="button primary" :disabled="!!busy" @click="saveEditor()">保存配置</button></footer>
+      </div></div>
+  </div>
+</template>

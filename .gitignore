@@ -1,0 +1,94 @@
+# Dependencies, build output and caches
+node_modules/
+.pnpm-store/
+.pnpm-virtual/
+.gradle/
+.kotlin/
+.cxx/
+.externalNativeBuild/
+build/
+dist/
+target/
+.cache/
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+htmlcov/
+.coverage
+.coverage.*
+*.pyc
+*.pyo
+
+# Local SDK paths, environment files and signing material
+local.properties
+keystore.properties
+key.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.key
+.env
+.env.*
+!.env.example
+!.env.*.example
+!.env.sample
+!.env.*.sample
+
+# Installer archives belong in release assets, not the source tree
+/releases/
+*.apk
+*.aab
+*.apk.idsig
+*.exe
+*.msi
+*.msix
+
+# Local upstream checkouts and backups
+/EasyTier-main/
+/qt-easy-tier-master/
+/android_app/
+/android_backup/
+/8.9/
+
+# Local debugging captures and duplicated source artwork
+/clash-*.xml
+/clash-*.png
+/c4147e7c178404fc6813f6ac001b5d4e.svg
+*.log
+*.log.*
+
+# Public documentation is opt-in; local development journals stay on this machine
+*.md
+!/README.md
+!/RELEASE_NOTES.md
+!/版本记录.md
+!/代理与Kotier共存配置教程.md
+!/android/FRONTEND_DEVELOPMENT_GUIDE.md
+!/android/RELEASE_SIGNING_PLAN.md
+!/backend/README.md
+!/backend/BACKEND_INTEGRATION_GUIDE.md
+!/backend/adapters/README.md
+!/backend/protocol/README.md
+!/desktop/README.md
+!/desktop/版本记录.md
+
+# Local installation, one-off repairs and retired update-service tooling
+/install_apk.py
+/android/fix.ps1
+/desktop/tools/local_update_server.py
+
+# Local IDE, assistant and OS files
+*.iml
+.idea/
+.vscode/
+.claude/
+.DS_Store
+Thumbs.db
+Desktop.ini

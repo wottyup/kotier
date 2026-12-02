@@ -1,0 +1,28 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Kotier",
+  "version": "0.7.0-dev.10",
+  "identifier": "app.wotty.kotier.desktop.web",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{ "title": "Kotier", "width": 1180, "height": 800, "minWidth": 900, "minHeight": 620, "backgroundColor": "#f5f8fc" }],
+    "security": { "csp": null }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico"],
+    "resources": {
+      "../runtime/easytier_ffi.dll": "easytier_ffi.dll",
+      "../runtime/wintun.dll": "wintun.dll",
+      "../runtime/Packet.dll": "Packet.dll",
+      "../runtime/WinDivert64.sys": "WinDivert64.sys.new"
+    },
+    "windows": { "nsis": { "languages": ["SimpChinese"], "template": "installer.nsi" } }
+  }
+}

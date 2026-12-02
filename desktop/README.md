@@ -1,0 +1,31 @@
+# Kotier Windows 桌面端
+
+这是 Windows 桌面版 0.7.0-dev.10（EasyTier 2.6.3 旧核心对照版）。界面用 Vue 3、TypeScript 和 Vite 编写，Tauri 2 负责 Windows 窗口和本机 EasyTier FFI 调用。
+
+## 开发模式
+
+从 F:\1code 工作区根目录运行：
+
+    pnpm --filter kotier-desktop-web dev
+
+浏览器打开 http://127.0.0.1:1420/，修改 src/ 中的 Vue、TypeScript、CSS 后会自动刷新。浏览器预览使用独立的本地示例数据；不会启动 Windows 虚拟网卡。
+
+需要使用本机 EasyTier 核心时，在另一个终端从工作区根目录运行：
+
+    pnpm --filter kotier-desktop-web tauri:dev
+
+Tauri 窗口使用同一个 Vite 页面并能热更新。启动需要 TUN 的网络时，Windows 会请求管理员权限，授权后的 EasyTier 核心在无窗口的后台进程运行，主窗口保持打开。前台通过本机环回连接读取状态和控制网络；管理员后台退出时会显示错误。EasyTier 核心的启动、停止和状态读取都在阻塞工作线程中执行，避免占住窗口。配置读取 %LOCALAPPDATA%\Wotty\KotierDesktop\ 中的 networks.json 和 servers.json。
+
+## 构建安装版
+
+Windows WebView2 使用 Kotier 自己的用户目录，并为普通进程与管理员进程分别保存浏览器数据，避免继承其他程序的 WebView2 目录设置导致提权后窗口初始化失败。网络配置仍保存在原目录。
+
+Node 依赖按根目录的 pnpm-workspace.yaml 管理，并使用 F:\1python\xiangmu\.pnpm-store。需要补齐本地依赖时，从工作区根目录运行 pnpm install。Rust 需要 Windows MSVC 工具链和 Tauri 构建环境。将 Windows 版 easytier_ffi.dll、wintun.dll、Packet.dll、WinDivert64.sys 放到被 Git 忽略的 `desktop/runtime/`，再运行：
+
+    pnpm --filter kotier-desktop-web tauri:build
+
+安装程序生成在 `desktop/src-tauri/target/release/bundle/nsis/`。归档时使用带时间戳的新文件名，保留之前的安装包。安装版依赖系统 WebView2。当前开发版未做真实跨设备组网验收，正式分发前还需检查驱动、管理员授权及端到端连通性。
+
+## 功能和数据
+
+网络页可导入、编辑、启动和停止配置，查看虚拟 IP、实时流量和内网设备。联机页可创建或加入房间。服务器页可加载社区节点、收藏并加入指定网络。关闭窗口会隐藏到系统托盘，托盘菜单可恢复窗口或退出。设置页可管理开机启动及自动回连。启用两者后，Windows 用户登录时恢复上次主动连接且仍存在的网络配置；手动断开或删除配置后不再恢复。使用 TUN 虚拟网卡时会请求管理员授权。此功能需要用户登录，不能在登录前作为 Windows 服务无人值守组网。网络密钥仍以 JSON 明文保存在当前 Windows 用户目录。
