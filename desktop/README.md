@@ -29,3 +29,13 @@ Node 依赖按根目录的 pnpm-workspace.yaml 管理，并使用 F:\1python\xia
 ## 功能和数据
 
 网络页可导入、编辑、启动和停止配置，查看虚拟 IP、实时流量和内网设备。联机页可创建或加入房间。服务器页可加载社区节点、收藏并加入指定网络。关闭窗口会隐藏到系统托盘，托盘菜单可恢复窗口或退出。设置页可管理开机启动及自动回连。启用两者后，Windows 用户登录时恢复上次主动连接且仍存在的网络配置；手动断开或删除配置后不再恢复。使用 TUN 虚拟网卡时会请求管理员授权。此功能需要用户登录，不能在登录前作为 Windows 服务无人值守组网。网络密钥仍以 JSON 明文保存在当前 Windows 用户目录。
+
+## 连接启动研究（2026-12-03）
+
+EasyTier 2.6.3 / 2.6.4 的官方 EXE、GUI 和 FFI 共用组网核心。默认允许在入口连接和路由同步后使用中继，后台继续尝试 P2P；开启“仅 P2P”会阻止没有直连的目标通过中继通信。路由变化由事件触发同步，源码没有固定等待一分钟的启动步骤。
+
+稳定版先准备 TUN 等本机资源，再注册入口节点。官方 main 的 42f076f2 快照已提前启动入口连接，并在停止前撤回路由；这是后续优化可参考的方向，不能直接保证解决当前环境的全部延迟。
+
+本机相同配置对照中，官方 2.6.4 EXE 约 41.9 秒首次 ping 通目标，约 45.0 秒收到 HTTP 响应；日志中的 TUN 就绪和入口握手分别约在 39 秒、41 秒。其余轮次初始化异常，路由采集也存在输出格式不匹配，不能据此排名不同启动方式的速度。本轮未定位初始化等待的具体系统调用，也未修改应用实现或核心版本。后续应分别测量监听、TUN、入口握手、路由和真实业务响应。
+
+源码参考：[稳定版启动顺序](https://github.com/EasyTier/EasyTier/blob/v2.6.4/easytier/src/instance/instance.rs#L1024)、[中继与直连选择](https://github.com/EasyTier/EasyTier/blob/v2.6.4/easytier/src/peers/peer_manager.rs#L1451)、[main 启停顺序](https://github.com/EasyTier/EasyTier/blob/42f076f2b1e5bdcf2d6db4afc8ec92605a634619/easytier-core/src/instance/lifecycle.rs#L111)。
