@@ -1,10 +1,50 @@
 use crate::engine::Engine;
 use serde_json::{json, Value};
-use std::{io::{BufRead, BufReader, Write}, net::{TcpListener, TcpStream}, path::PathBuf, time::{Duration, Instant}};
+use std::{io::{BufRead, BufReader, Write}, net::{TcpListener, TcpStream}, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle}, path::PathBuf, sync::Arc, time::{Duration, Instant}};
 
 pub struct RemoteEngine {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
+    abort_handle: Arc<AbortHandle>,
+    poisoned: bool,
+}
+
+pub struct AbortHandle {
+    watchdog: TcpStream,
+    process: OwnedHandle,
+}
+
+fn terminate_process(process: &OwnedHandle) -> Result<(), String> {
+    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::{TerminateProcess, WaitForSingleObject}};
+    let handle = process.as_raw_handle();
+    if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 { return Ok(()); }
+    if unsafe { TerminateProcess(handle, 1) } == 0 {
+        return Err(format!("管理员后台无法结束：{}", std::io::Error::last_os_error()));
+    }
+    if unsafe { WaitForSingleObject(handle, 3000) } != WAIT_OBJECT_0 {
+        return Err("管理员后台退出超时".into());
+    }
+    Ok(())
+}
+
+impl AbortHandle {
+    pub fn abort(&self) -> Result<(), String> {
+        use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
+        if self.has_exited() { return Ok(()); }
+        // The watchdog uses a separate socket, so a blocked FFI call cannot
+        // hide a pending command from it.
+        let mut signal = &self.watchdog;
+        let _ = signal.write_all(&[1]);
+        if unsafe { WaitForSingleObject(self.process.as_raw_handle(), 3000) } == WAIT_OBJECT_0 {
+            return Ok(());
+        }
+        terminate_process(&self.process)
+    }
+
+    pub fn has_exited(&self) -> bool {
+        use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
+        unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+    }
 }
 
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
@@ -17,26 +57,38 @@ impl Drop for RemoteEngine {
 }
 
 impl RemoteEngine {
+    pub fn abort_handle(&self) -> Arc<AbortHandle> { Arc::clone(&self.abort_handle) }
+
+    pub fn has_exited(&self) -> bool { self.abort_handle.has_exited() }
+
+    pub fn is_poisoned(&self) -> bool { self.poisoned }
+
+    pub fn abort(&self) -> Result<(), String> {
+        self.abort_handle.abort()
+    }
+
     pub fn request(&mut self, command: &str, value: Option<&str>) -> Result<Value, String> {
+        if self.poisoned { return Err("管理员后台状态通道已超时，请关闭旧网络后重试".into()); }
         let request = serde_json::to_vec(&json!({"command": command, "value": value})).map_err(|error| error.to_string())?;
         if request.len() > MAX_REQUEST_BYTES { return Err("网络配置过大".into()); }
-        self.writer.write_all(&request).map_err(|error| error.to_string())?;
-        self.writer.write_all(b"\n").map_err(|error| error.to_string())?;
-        self.writer.flush().map_err(|error| error.to_string())?;
+        self.writer.write_all(&request).map_err(|error| { self.poisoned = true; error.to_string() })?;
+        self.writer.write_all(b"\n").map_err(|error| { self.poisoned = true; error.to_string() })?;
+        self.writer.flush().map_err(|error| { self.poisoned = true; error.to_string() })?;
         let mut line = String::new();
-        if self.reader.read_line(&mut line).map_err(|error| format!("管理员后台无响应：{error}"))? == 0 {
+        if self.reader.read_line(&mut line).map_err(|error| { self.poisoned = true; format!("管理员后台无响应：{error}") })? == 0 {
+            self.poisoned = true;
             return Err("管理员后台已退出，请重新运行网络".into());
         }
-        if line.len() > MAX_RESPONSE_BYTES { return Err("管理员后台响应过大".into()); }
-        let response: Value = serde_json::from_str(&line).map_err(|error| error.to_string())?;
+        if line.len() > MAX_RESPONSE_BYTES { self.poisoned = true; return Err("管理员后台响应过大".into()); }
+        let response: Value = serde_json::from_str(&line).map_err(|error| { self.poisoned = true; error.to_string() })?;
         if let Some(error) = response.get("error").and_then(Value::as_str) { return Err(error.to_owned()); }
-        response.get("result").cloned().ok_or("管理员后台响应无效".into())
+        response.get("result").cloned().ok_or_else(|| { self.poisoned = true; "管理员后台响应无效".into() })
     }
 }
 
 pub fn launch() -> Result<RemoteEngine, String> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_HIDE};
+    use windows_sys::Win32::UI::{Shell::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS}, WindowsAndMessaging::SW_HIDE};
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|error| error.to_string())?;
     listener.set_nonblocking(true).map_err(|error| error.to_string())?;
     let port = listener.local_addr().map_err(|error| error.to_string())?.port();
@@ -45,28 +97,64 @@ pub fn launch() -> Result<RemoteEngine, String> {
     let path: Vec<u16> = executable.as_os_str().encode_wide().chain(Some(0)).collect();
     let action: Vec<u16> = "runas".encode_utf16().chain(Some(0)).collect();
     let args: Vec<u16> = format!("--engine-helper={port}:{token}").encode_utf16().chain(Some(0)).collect();
-    let launched = unsafe { ShellExecuteW(std::ptr::null_mut(), action.as_ptr(), path.as_ptr(), args.as_ptr(), std::ptr::null(), SW_HIDE) };
-    if launched as isize <= 32 { return Err("Windows 管理员授权未完成".into()); }
+    let mut launch_info = SHELLEXECUTEINFOW::default();
+    launch_info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    launch_info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    launch_info.lpVerb = action.as_ptr();
+    launch_info.lpFile = path.as_ptr();
+    launch_info.lpParameters = args.as_ptr();
+    launch_info.nShow = SW_HIDE;
+    if unsafe { ShellExecuteExW(&mut launch_info) } == 0 {
+        return Err(format!("Windows 管理员授权未完成：{}", std::io::Error::last_os_error()));
+    }
+    if launch_info.hProcess.is_null() { return Err("无法记录管理员后台进程".into()); }
+    // Retaining the exact process handle prevents PID reuse from targeting another process.
+    let process = unsafe { OwnedHandle::from_raw_handle(launch_info.hProcess) };
     let deadline = Instant::now() + Duration::from_secs(90);
+    let mut command_stream = None;
+    let mut watchdog_stream = None;
+    let mut command_at = None;
     loop {
+        if unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(process.as_raw_handle(), 0) }
+            == windows_sys::Win32::Foundation::WAIT_OBJECT_0 {
+            return Err("管理员后台提前退出".into());
+        }
         match listener.accept() {
             Ok((stream, address)) if address.ip().is_loopback() => {
                 // On Windows an accepted socket can inherit the listener's
                 // nonblocking mode. Handshake and requests need blocking I/O.
                 stream.set_nonblocking(false).map_err(|error| error.to_string())?;
-                stream.set_read_timeout(Some(Duration::from_secs(45))).map_err(|error| error.to_string())?;
-                stream.set_write_timeout(Some(Duration::from_secs(45))).map_err(|error| error.to_string())?;
+                stream.set_read_timeout(Some(Duration::from_secs(12))).map_err(|error| error.to_string())?;
+                stream.set_write_timeout(Some(Duration::from_secs(12))).map_err(|error| error.to_string())?;
                 let mut reader = BufReader::new(stream.try_clone().map_err(|error| error.to_string())?);
                 let mut greeting = String::new();
                 reader.read_line(&mut greeting).map_err(|error| error.to_string())?;
-                if greeting.trim_end() != token { continue; }
-                return Ok(RemoteEngine { reader, writer: stream });
+                if greeting.trim_end() == format!("{token}:command") {
+                    command_stream = Some(stream);
+                    command_at = Some(Instant::now());
+                }
+                else if greeting.trim_end() == format!("{token}:watchdog") { watchdog_stream = Some(stream); }
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(error.to_string()),
         }
-        if Instant::now() >= deadline { return Err("管理员后台启动超时".into()); }
+        if command_stream.is_some() && watchdog_stream.is_some() {
+            let stream = command_stream.take().unwrap();
+            let watchdog = watchdog_stream.take().unwrap();
+            watchdog.set_write_timeout(Some(Duration::from_secs(2))).map_err(|error| error.to_string())?;
+            let reader = BufReader::new(stream.try_clone().map_err(|error| error.to_string())?);
+            let abort_handle = Arc::new(AbortHandle { watchdog, process });
+            return Ok(RemoteEngine { reader, writer: stream, abort_handle, poisoned: false });
+        }
+        if command_at.is_some_and(|started| started.elapsed() > Duration::from_secs(12)) {
+            let _ = terminate_process(&process);
+            return Err("管理员后台监控通道启动超时".into());
+        }
+        if Instant::now() >= deadline {
+            let _ = terminate_process(&process);
+            return Err("管理员后台启动超时".into());
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -77,9 +165,24 @@ pub fn run(argument: &str) -> Result<(), String> {
     if uuid::Uuid::parse_str(token).is_err() { return Err("管理员后台令牌无效".into()); }
     let port: u16 = port.parse().map_err(|_| "管理员后台端口无效")?;
     let mut writer = TcpStream::connect(("127.0.0.1", port)).map_err(|error| error.to_string())?;
-    writer.write_all(format!("{token}\n").as_bytes()).map_err(|error| error.to_string())?;
+    writer.write_all(format!("{token}:command\n").as_bytes()).map_err(|error| error.to_string())?;
     writer.flush().map_err(|error| error.to_string())?;
     let mut reader = BufReader::new(writer.try_clone().map_err(|error| error.to_string())?);
+    let mut parent_connection = TcpStream::connect(("127.0.0.1", port)).map_err(|error| error.to_string())?;
+    parent_connection.write_all(format!("{token}:watchdog").as_bytes()).map_err(|error| error.to_string())?;
+    parent_connection.write_all(&[10]).map_err(|error| error.to_string())?;
+    parent_connection.flush().map_err(|error| error.to_string())?;
+    // A separate socket keeps watchdog signals independent of command data.
+    std::thread::spawn(move || {
+        let mut byte = [0u8; 1];
+        loop {
+            match std::io::Read::read(&mut parent_connection, &mut byte) {
+                Ok(0) | Err(_) => std::process::exit(0),
+                Ok(_) if byte[0] == 1 => std::process::exit(0),
+                Ok(_) => {}
+            }
+        }
+    });
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let install_dir = executable.parent().ok_or("找不到安装目录")?;
     let resource_path = install_dir.join("resources").join("easytier_ffi.dll");

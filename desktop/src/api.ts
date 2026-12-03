@@ -14,6 +14,10 @@ function savePreview(data: Snapshot): Snapshot { localStorage.setItem(key, JSON.
 const unsupported = () => { throw new Error('浏览器预览用于调整界面；请在 Tauri 开发窗口运行真实组网。') }
 
 export async function snapshot(): Promise<Snapshot> { return isDesktop ? invoke<Snapshot>('snapshot') : preview() }
+export async function probePeers(source: string, targets: string[]): Promise<boolean> {
+  if (!isDesktop) return false
+  return invoke<boolean>('probe_peers', { source, targets })
+}
 export async function newProfile(): Promise<Profile> {
   if (isDesktop) return invoke<Profile>('new_profile')
   return { ...structuredClone(demoSnapshot.profiles[0]), instance_name: crypto.randomUUID(), network_label: '', network_name: '', network_secret: '' }
@@ -38,7 +42,7 @@ export async function importProfile(contents: string): Promise<void> {
   await saveProfile(profile)
 }
 export async function startProfile(instance: string): Promise<void> { if (!isDesktop) unsupported(); return invoke('start_profile', { instance }) }
-export async function stopProfile(instance: string): Promise<void> { if (!isDesktop) unsupported(); return invoke('stop_profile', { instance }) }
+export async function stopProfile(instance: string): Promise<boolean> { if (!isDesktop) unsupported(); return invoke<boolean>('stop_profile', { instance }) }
 export async function saveFavorites(favorites: Favorite[]): Promise<void> {
   if (isDesktop) return invoke('save_favorites', { favorites })
   const data = preview(); data.favorites = favorites; savePreview(data)

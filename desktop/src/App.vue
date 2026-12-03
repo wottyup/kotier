@@ -59,11 +59,24 @@ const updateDownloading = ref(false)
 const updateInstalling = ref(false)
 const importInput = ref<HTMLInputElement | null>(null)
 const traffic = ref<Record<string, { down: number; up: number }>>({})
+const snapshotStale = ref(false)
+const helperExited = ref(false)
+const peerReachability = ref<Record<string, boolean>>({})
+const healthFailures = new Map<string, number>()
 let timer: ReturnType<typeof setInterval> | undefined
+let healthTimer: ReturnType<typeof setInterval> | undefined
 let startupTimer: ReturnType<typeof setInterval> | undefined
 let startupRefreshUntil = 0
 let noticeTimer: ReturnType<typeof setTimeout> | undefined
 let polling = false
+let healthPolling = false
+let stopRequested = false
+let stopNeedsRefresh = false
+let snapshotGeneration = 0
+const stoppingInstance = ref('')
+let lastSnapshotAt = 0
+let lastSnapshotErrorAt = 0
+let lastHealthErrorAt = 0
 const lastSample = new Map<string, number>()
 const sampleByPeer = new Map<string, { rx: number; tx: number }>()
 const shownListenerErrors = new Map<string, string>()
@@ -86,20 +99,23 @@ const runtime = computed(() => data.value?.runtime ?? {})
 const runningProfiles = computed(() => profiles.value.filter(profile => Boolean(runtime.value[profile.instance_name])))
 const runningCount = computed(() => Object.keys(runtime.value).length)
 const oneClickRunning = computed(() => Boolean(runtime.value[oneClickInstance]))
+const snapshotWarning = computed(() => snapshotStale.value && runningCount.value > 0)
+const networkUnavailable = computed(() => snapshotWarning.value || Object.values(peerReachability.value).some(reachable => !reachable))
 const oneClickCode = computed(() => data.value?.one_click)
 const currentProfile = computed(() => profiles.value.find(profile => profile.instance_name === selectedProfile.value))
 const allDevices = computed(() => Object.entries(runtime.value).flatMap(([instance, info]) =>
   devices(info).map(device => ({ ...device, instance, network: profiles.value.find(profile => profile.instance_name === instance)?.network_label ||
     profiles.value.find(profile => profile.instance_name === instance)?.network_name || (instance === 'QtET-OneClick' ? '联机房间' : instance) }))))
 const selectedDevices = computed(() => devices(runtime.value[selectedProfile.value]))
+const visibleDevices = computed(() => snapshotStale.value ? [] : selectedDevices.value)
 const roomDevices = computed(() => devices(runtime.value[oneClickInstance]))
 const roomLocalIp = computed(() => roomDevices.value.find(device => device.local)?.ip || '--')
 const roomHostIp = computed(() => roomDevices.value.find(device => !device.local && device.hostname.toLowerCase() === 'host')?.ip || '--')
 const roomPeerCount = computed(() => roomDevices.value.filter(device => !device.local && device.connection !== 'server').length)
 const roomRuntimeError = computed(() => runtime.value[oneClickInstance]?.error_msg || '')
 const localDevice = computed(() => selectedDevices.value.find(device => device.local))
-const aggregateTraffic = computed(() => Object.values(traffic.value).reduce((total, sample) => ({ down: total.down + sample.down, up: total.up + sample.up }), { down: 0, up: 0 }))
-const aggregateLatency = computed(() => Object.values(runtime.value).flatMap(info => devices(info).map(device => device.latency)).filter(value => value > 0).sort((a, b) => a - b)[0] ?? 0)
+const aggregateTraffic = computed(() => networkUnavailable.value ? { down: 0, up: 0 } : Object.values(traffic.value).reduce((total, sample) => ({ down: total.down + sample.down, up: total.up + sample.up }), { down: 0, up: 0 }))
+const aggregateLatency = computed(() => networkUnavailable.value ? 0 : (Object.values(runtime.value).flatMap(info => devices(info).map(device => device.latency)).filter(value => value > 0).sort((a, b) => a - b)[0] ?? 0))
 const directAddress = computed(() => {
   if (localDevice.value?.ip && localDevice.value.ip !== '--') return localDevice.value.ip
   const profile = currentProfile.value
@@ -174,17 +190,46 @@ function listenerPortHint(error: string): string | null {
   const port = error.match(/(?:tcp|udp):[/][/][^ :]+:([0-9]{1,5})/i)?.[1]
   return (port ? '本机监听端口 ' + port : '本机监听端口') + ' 无法使用（可能被 Windows 保留或被其他程序占用）。请到网络配置修改“本机监听端口”，保存后重新运行网络。'
 }
-async function perform(label: string, action: () => Promise<unknown>) {
+async function perform(label: string, action: () => Promise<unknown>, instance = '') {
   if (busy.value) return
   busy.value = label
+  const stoppedInstance = label === '停止网络' ? instance : ''
   try {
-    await action()
-    await refresh()
+    if (label === '停止网络') { stopRequested = true; stopNeedsRefresh = true; snapshotGeneration++; stoppingInstance.value = stoppedInstance }
+    const result = await action()
+    if (label === '停止网络' && stoppedInstance && data.value) {
+      data.value = { ...data.value, runtime: result === true ? {} : Object.fromEntries(Object.entries(data.value.runtime).filter(([instance]) => instance !== stoppedInstance)) }
+      peerReachability.value = result === true ? {} : Object.fromEntries(Object.entries(peerReachability.value).filter(([instance]) => instance !== stoppedInstance))
+      if (result === true) {
+        healthFailures.clear()
+        data.value = { ...data.value, one_click: null }
+      }
+      healthFailures.delete(stoppedInstance)
+      helperExited.value = false
+      if (result === true || !Object.keys(data.value.runtime).length) snapshotStale.value = false
+    }
+    if (label !== '停止网络') await refresh()
     if (label === '启动网络') beginStartupRefresh()
     if (label !== '启动网络' || !Object.values(runtime.value).some(info => info.error_msg && listenerPortHint(info.error_msg))) notify(label + '成功')
   }
-  catch (error) { notify(listenerPortHint(errorText(error)) || errorText(error), true) }
-  finally { busy.value = '' }
+  catch (error) {
+    const detail = errorText(error)
+    if (label === '停止网络' && /已结束卡住的后台|已结束异常的管理员后台|管理员后台已退出/.test(detail) && data.value) {
+      data.value = { ...data.value, runtime: {} }
+      peerReachability.value = {}
+      healthFailures.clear()
+      snapshotStale.value = false
+      helperExited.value = false
+      data.value = { ...data.value, one_click: null }
+    }
+    notify(listenerPortHint(detail) || detail, true)
+  }
+  finally {
+    stopRequested = false
+    stoppingInstance.value = ''
+    busy.value = ''
+    if (label === '停止网络' && !polling) { stopNeedsRefresh = false; void refresh() }
+  }
 }
 function beginStartupRefresh() {
   startupRefreshUntil = Date.now() + 5000
@@ -199,11 +244,16 @@ function beginStartupRefresh() {
   }, 350)
 }
 async function refresh() {
-  if (polling) return
+  if (polling || stopRequested) return
   polling = true
+  const generation = snapshotGeneration
   try {
     const next = await api.snapshot()
+    if (stopRequested || generation !== snapshotGeneration) return
     const now = Date.now()
+    lastSnapshotAt = now
+    snapshotStale.value = false
+    helperExited.value = false
     const nextTraffic: Record<string, { down: number; up: number }> = {}
     const currentPeers = new Map<string, { rx: number; tx: number }>()
     for (const [instance, info] of Object.entries(next.runtime)) {
@@ -251,11 +301,63 @@ async function refresh() {
     if (!selectedProfile.value || !next.profiles.some(profile => profile.instance_name === selectedProfile.value)) {
       selectedProfile.value = next.profiles.find(profile => next.runtime[profile.instance_name])?.instance_name || next.profiles[0]?.instance_name || ''
     }
-  } catch (error) { notify(errorText(error), true) }
-  finally { polling = false }
+  } catch (error) {
+    if (stopRequested || generation !== snapshotGeneration) return
+    snapshotStale.value = true
+    if (/管理员后台已退出/.test(errorText(error))) helperExited.value = true
+    if (Date.now() - lastSnapshotErrorAt > 30000) {
+      lastSnapshotErrorAt = Date.now()
+      notify('EasyTier 状态读取失败：' + errorText(error), true)
+    }
+  }
+  finally {
+    polling = false
+    if (stopNeedsRefresh && !stopRequested) { stopNeedsRefresh = false; void refresh() }
+  }
 }
-onMounted(() => { void refresh(); timer = setInterval(() => { void refresh() }, 2000) })
-onUnmounted(() => { if (timer) clearInterval(timer); if (startupTimer) clearInterval(startupTimer); if (noticeTimer) clearTimeout(noticeTimer) })
+async function checkPeerHealth() {
+  if (healthPolling || !api.isDesktop) return
+  healthPolling = true
+  const now = Date.now()
+  if (lastSnapshotAt && now - lastSnapshotAt > 12000) snapshotStale.value = true
+  if (stopRequested || busy.value === '启动网络') { healthPolling = false; return }
+  const checkedInstances = Object.keys(runtime.value)
+  try {
+    const checks = Object.entries(runtime.value).map(async ([instance, info]) => {
+      const peers = devices(info).filter(device => !device.local && device.connection !== 'server' && device.ip !== '--')
+      const source = devices(info).find(device => device.local)?.ip
+      if (info.running === false || info.error_msg || !source || source === '--' || !peers.length) return { instance, reachable: null }
+      return { instance, reachable: await api.probePeers(source, peers.slice(0, 3).map(device => device.ip)) }
+    })
+    const results = await Promise.all(checks)
+    if (stopRequested || busy.value === '启动网络' || checkedInstances.some(instance => !(instance in runtime.value))) return
+    const next: Record<string, boolean> = {}
+    for (const result of results) {
+      if (result.reachable === null) { healthFailures.delete(result.instance); continue }
+      const failures = result.reachable ? 0 : (healthFailures.get(result.instance) || 0) + 1
+      healthFailures.set(result.instance, failures)
+      next[result.instance] = result.reachable || failures < 2
+    }
+    for (const instance of healthFailures.keys()) if (!(instance in runtime.value)) healthFailures.delete(instance)
+    peerReachability.value = next
+  } catch (error) {
+    if (Date.now() - lastHealthErrorAt > 30000) {
+      lastHealthErrorAt = Date.now()
+      notify(errorText(error), true)
+    }
+  } finally { healthPolling = false }
+}
+onMounted(() => {
+  void refresh()
+  timer = setInterval(() => { void refresh() }, 2000)
+  healthTimer = setInterval(() => { void checkPeerHealth() }, 5000)
+})
+onUnmounted(() => {
+  if (timer) clearInterval(timer)
+  if (healthTimer) clearInterval(healthTimer)
+  if (startupTimer) clearInterval(startupTimer)
+  if (noticeTimer) clearTimeout(noticeTimer)
+})
 function toggleTheme() {
   darkMode.value = !darkMode.value
   localStorage.setItem(themeStorageKey, darkMode.value ? 'dark' : 'light')
@@ -265,18 +367,37 @@ function toggleTheme() {
 async function performRoom(label: string, action: () => Promise<unknown>) {
   if (busy.value) return
   busy.value = label
+  const closingRoom = label === '关闭房间' || label === '离开房间'
   linkMessage.value = ''
   try {
+    if (closingRoom) { stopRequested = true; stopNeedsRefresh = true; snapshotGeneration++ }
     await action()
-    await refresh()
+    if (closingRoom) {
+      if (data.value) data.value = { ...data.value, runtime: Object.fromEntries(Object.entries(data.value.runtime).filter(([instance]) => instance !== oneClickInstance)), one_click: null }
+      peerReachability.value = Object.fromEntries(Object.entries(peerReachability.value).filter(([instance]) => instance !== oneClickInstance))
+      healthFailures.delete(oneClickInstance)
+      snapshotStale.value = false
+    } else await refresh()
     linkMessage.value = label === '创建房间' ? '房间已启动，请将联机码发送给好友。' : label === '加入房间' ? '房间节点已启动，正在发现房主…' : label === '关闭房间' ? '已停止联机房间。' : '已离开联机房间。'
     linkMessageError.value = false
     notify(label + '成功')
   } catch (error) {
+    if (closingRoom && /已结束卡住的后台|已结束异常的管理员后台|管理员后台已退出/.test(errorText(error)) && data.value) {
+      data.value = { ...data.value, runtime: {}, one_click: null }
+      peerReachability.value = {}
+      healthFailures.clear()
+      snapshotStale.value = false
+    }
     linkMessage.value = errorText(error)
     linkMessageError.value = true
     notify(errorText(error), true)
-  } finally { busy.value = '' }
+  } finally {
+    stopRequested = false
+    busy.value = ''
+    if (closingRoom) {
+      if (!polling) { stopNeedsRefresh = false; void refresh() }
+    }
+  }
 }
 
 function go(next: Page) {
@@ -306,9 +427,17 @@ async function selectDeviceIcon(type: string) {
 function stateOf(instance: string) {
   const info = runtime.value[instance]
   if (!info) return '未连接'
-  if (busy.value === '停止网络' && selectedProfile.value === instance) return '正在断开'
+  if (busy.value === '停止网络' && stoppingInstance.value === instance) return '正在断开'
+  if (helperExited.value) return '后台已退出'
+  if (snapshotStale.value) return '状态读取超时'
   if (info.error_msg) return '连接异常'
-  return info.running === false ? '连接中' : '运行中'
+  if (info.running === false) return '连接中'
+  if (peerReachability.value[instance] === false) return '内网不可达'
+  return '运行中'
+}
+function profileReachable(instance: string) {
+  const info = runtime.value[instance]
+  return Boolean(info && !info.error_msg && info.running !== false && !(busy.value === '停止网络' && stoppingInstance.value === instance) && !helperExited.value && !snapshotStale.value && peerReachability.value[instance] !== false)
 }
 function toggleProfileMenu(instance: string) {
   profileMenuOpen.value = profileMenuOpen.value === instance ? '' : instance
@@ -557,6 +686,7 @@ async function openCommunityStatus() {
 
         <template v-if="page === 'network'">
           <div v-if="data?.resume_error" class="resume-error" role="alert"><strong>网络恢复失败</strong><span>{{ data.resume_error }}</span><span>请检查网络配置后重试。</span></div>
+          <div v-if="snapshotWarning" class="resume-error" role="alert"><strong>{{ helperExited ? '管理员后台已退出' : '连接状态无法确认' }}</strong><span>{{ helperExited ? '下面的设备信息已失效，请关闭旧网络后重新运行。' : 'EasyTier 状态读取超时；下面的设备信息可能已经过期。关闭网络仍可尝试。' }}</span></div>
           <section class="metrics-grid" aria-label="网络实时指标">
             <article class="metric-card"><span>延迟</span><strong>{{ aggregateLatency ? aggregateLatency + ' ms' : '--' }}</strong></article>
             <article class="metric-card"><span>下载速率</span><strong>{{ runningCount ? formatSpeed(aggregateTraffic.down) : '--' }}</strong></article>
@@ -580,17 +710,17 @@ async function openCommunityStatus() {
             <div v-if="!profiles.length" class="profile-empty"><strong>还没有网络配置</strong><p>添加一个网络，或导入已有配置。</p><div class="empty-actions"><button class="button primary" @click="openEditor()"><Plus :size="15" />添加网络</button><button class="button secondary" @click="importInput?.click()"><FileInput :size="15" />导入配置</button></div></div>
             <div v-else class="legacy-profile-list"><article v-for="profile in profiles" :key="profile.instance_name" class="legacy-profile" :class="{ selected: selectedProfile === profile.instance_name, running: runtime[profile.instance_name] }" @click="selectedProfile = profile.instance_name">
               <div class="profile-main"><button class="profile-symbol device-icon-button" :aria-label="'修改 ' + profile.hostname + ' 的设备图标'" title="修改图标" @click.stop="editDeviceIcon(profile.instance_name, { id: profile.hostname, hostname: profile.hostname })"><DeviceIcon :type="deviceIconType(profile.instance_name, profile.hostname)" :dark="darkMode" :size="19" /><Pencil class="device-icon-edit" :size="10" /></button><div class="profile-details"><strong>{{ profileName(profile) }}</strong><span>网络：{{ profile.network_name }}</span></div>
-                <span class="state-pill" :class="{ connected: runtime[profile.instance_name] }"><i class="status-light" :class="{ off: !runtime[profile.instance_name] }"></i>{{ stateOf(profile.instance_name) }}</span>
+                <span class="state-pill" :class="{ connected: profileReachable(profile.instance_name) }"><i class="status-light" :class="{ off: !profileReachable(profile.instance_name) }"></i>{{ stateOf(profile.instance_name) }}</span>
                 <div class="profile-menu-wrap"><button class="profile-menu-button" :aria-label="profileName(profile) + ' 的更多操作'" :aria-expanded="profileMenuOpen === profile.instance_name" @click.stop="toggleProfileMenu(profile.instance_name)"><EllipsisVertical :size="20" /></button><div v-if="profileMenuOpen === profile.instance_name" class="profile-menu" @click.stop><button @click="openEditor(profile); profileMenuOpen = ''"><Pencil :size="15" />编辑配置</button><button @click="exportProfile(profile); profileMenuOpen = ''"><Share2 :size="15" />导出配置</button><button class="danger" :disabled="!!runtime[profile.instance_name]" @click="removeProfile(profile); profileMenuOpen = ''"><Trash2 :size="15" />删除配置</button></div></div>
-                <button class="profile-toggle" :class="{ on: !!runtime[profile.instance_name] }" role="switch" :aria-checked="!!runtime[profile.instance_name]" :aria-label="(runtime[profile.instance_name] ? '停止 ' : '连接 ') + profileName(profile)" :disabled="!!busy" @click.stop="perform(runtime[profile.instance_name] ? '停止网络' : '启动网络', () => runtime[profile.instance_name] ? api.stopProfile(profile.instance_name) : api.startProfile(profile.instance_name))"><i></i></button>
+                <button class="profile-toggle" :class="{ on: !!runtime[profile.instance_name] }" role="switch" :aria-checked="!!runtime[profile.instance_name]" :aria-label="(runtime[profile.instance_name] ? '停止 ' : '连接 ') + profileName(profile)" :disabled="!!busy" @click.stop="perform(runtime[profile.instance_name] ? '停止网络' : '启动网络', () => runtime[profile.instance_name] ? api.stopProfile(profile.instance_name) : api.startProfile(profile.instance_name), profile.instance_name)"><i></i></button>
               </div>
-              <div v-if="runtime[profile.instance_name]" class="profile-devices"><div v-for="device in devices(runtime[profile.instance_name])" :key="device.id" class="profile-device"><button class="device-icon-button" :aria-label="'修改 ' + device.hostname + ' 的设备图标'" title="修改图标" @click.stop="editDeviceIcon(profile.instance_name, device)"><DeviceIcon :type="deviceIconType(profile.instance_name, device.id)" :dark="darkMode" :size="18" /><Pencil class="device-icon-edit" :size="10" /></button><strong>{{ device.hostname }}</strong><span>{{ device.local ? '本机' : device.connection === 'direct' ? '直连' : device.connection === 'relay' ? '中继' : '服务器节点' }}</span><code>{{ device.ip }}</code><span class="peer-latency">{{ device.latency ? device.latency + ' ms' : '' }}</span><button class="mini-button copy-peer" :disabled="device.ip === '--'" @click.stop="copy(device.ip)"><Copy :size="12" />复制 IP</button></div></div>
+              <div v-if="runtime[profile.instance_name] && !snapshotStale" class="profile-devices"><div v-for="device in devices(runtime[profile.instance_name])" :key="device.id" class="profile-device"><button class="device-icon-button" :aria-label="'修改 ' + device.hostname + ' 的设备图标'" title="修改图标" @click.stop="editDeviceIcon(profile.instance_name, device)"><DeviceIcon :type="deviceIconType(profile.instance_name, device.id)" :dark="darkMode" :size="18" /><Pencil class="device-icon-edit" :size="10" /></button><strong>{{ device.hostname }}</strong><span>{{ device.local ? '本机' : device.connection === 'direct' ? '直连' : device.connection === 'relay' ? '中继' : '服务器节点' }}</span><code>{{ device.ip }}</code><span class="peer-latency">{{ device.latency ? device.latency + ' ms' : '' }}</span><button class="mini-button copy-peer" :disabled="device.ip === '--'" @click.stop="copy(device.ip)"><Copy :size="12" />复制 IP</button></div></div>
             </article></div>
             <div v-if="profiles.length" class="profile-footer"><span>共 {{ profiles.length }} 个网络配置</span><div class="profile-footer-actions"><button class="mini-button" @click="importInput?.click()"><FileInput :size="13" />导入配置</button><button class="mini-button" :disabled="!currentProfile" @click="currentProfile && exportProfile(currentProfile)"><Share2 :size="13" />导出配置</button></div></div>
           </section>
           <section v-if="currentProfile" class="mobile-profile-actions"><button class="mini-button" @click="exportProfile(currentProfile)">导出当前配置</button><button class="mini-button" @click="openEditor(currentProfile)">编辑当前配置</button></section>
           <section class="section-panel legacy-devices-panel"><div class="section-head"><div><h2>内网设备 <span class="count">{{ selectedDevices.length }}</span></h2><p>{{ currentProfile ? profileName(currentProfile) : '选择网络后查看设备' }} · 启动后快速更新</p></div></div>
-            <div v-if="!runtime[selectedProfile]" class="empty compact"><strong>网络尚未运行</strong><p>连接后会显示本机和同一内网的设备。</p></div><div v-else-if="!selectedDevices.length" class="empty compact"><strong>正在发现设备</strong><p>请检查入口服务器、网络名称和密钥。</p></div><div v-else class="device-list"><div v-for="device in selectedDevices" :key="device.id" class="device-row"><button class="device-mark device-icon-button" :aria-label="'修改 ' + device.hostname + ' 的设备图标'" title="修改图标" @click="editDeviceIcon(selectedProfile, device)"><DeviceIcon :type="deviceIconType(selectedProfile, device.id)" :dark="darkMode" :size="18" /><Pencil class="device-icon-edit" :size="10" /></button><div class="device-name"><strong>{{ device.hostname }}</strong><span>{{ device.local ? '本机设备' : device.connection === 'direct' ? '直连' : device.connection === 'relay' ? '中继' : '服务器节点' }}</span></div><span class="mono device-ip">{{ device.ip }}</span><span class="device-latency">{{ device.local ? '本机' : device.latency ? device.latency + ' ms' : '--' }}</span><button class="mini-button" :disabled="device.ip === '--'" @click="copy(device.ip)"><Copy :size="12" />复制 IP</button></div></div>
+            <div v-if="!runtime[selectedProfile]" class="empty compact"><strong>网络尚未运行</strong><p>连接后会显示本机和同一内网的设备。</p></div><div v-else-if="snapshotStale" class="empty compact"><strong>设备状态无法确认</strong><p>EasyTier 状态读取失败，请尝试关闭网络。</p></div><div v-else-if="!visibleDevices.length" class="empty compact"><strong>正在发现设备</strong><p>请检查入口服务器、网络名称和密钥。</p></div><div v-else class="device-list"><div v-for="device in visibleDevices" :key="device.id" class="device-row"><button class="device-mark device-icon-button" :aria-label="'修改 ' + device.hostname + ' 的设备图标'" title="修改图标" @click="editDeviceIcon(selectedProfile, device)"><DeviceIcon :type="deviceIconType(selectedProfile, device.id)" :dark="darkMode" :size="18" /><Pencil class="device-icon-edit" :size="10" /></button><div class="device-name"><strong>{{ device.hostname }}</strong><span>{{ device.local ? '本机设备' : device.connection === 'direct' ? '直连' : device.connection === 'relay' ? '中继' : '服务器节点' }}</span></div><span class="mono device-ip">{{ device.ip }}</span><span class="device-latency">{{ device.local ? '本机' : device.latency ? device.latency + ' ms' : '--' }}</span><button class="mini-button" :disabled="device.ip === '--'" @click="copy(device.ip)"><Copy :size="12" />复制 IP</button></div></div>
           </section>
         </template>
 

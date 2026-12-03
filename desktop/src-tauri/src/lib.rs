@@ -206,6 +206,11 @@ fn remember_connection(instance: &str, connected: bool) -> Result<(), String> {
     config::save("active-networks.json", &names.into_iter().map(Value::String).collect::<Vec<_>>())
 }
 
+fn forget_connections() -> Result<(), String> {
+    let _guard = CONNECTIONS_LOCK.lock().map_err(|_| "网络恢复记录不可用")?;
+    config::save("active-networks.json", &Vec::<Value>::new())
+}
+
 async fn run_engine<T, F>(engine: Arc<Engine>, action: F) -> Result<T, String>
 where
     T: Send + 'static,
@@ -252,7 +257,7 @@ async fn snapshot(state: tauri::State<'_, AppState>) -> Result<Snapshot, String>
         let available = engine.available();
         let runtime = if available { engine.collect()? } else {
             #[cfg(windows)]
-            if engine.using_remote() { return Err("管理员后台已退出，请重新启动 Kotier".into()); }
+            if engine.using_remote() { return Err("管理员后台无响应，请重新运行网络".into()); }
             Map::new()
         };
         Ok((available, runtime))
@@ -269,6 +274,41 @@ async fn snapshot(state: tauri::State<'_, AppState>) -> Result<Snapshot, String>
         one_click,
         resume_error,
     })
+}
+
+#[tauri::command]
+async fn probe_peers(source: String, targets: Vec<String>) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        use std::{net::Ipv4Addr, os::windows::process::CommandExt, process::{Command, Stdio}};
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        let source: Ipv4Addr = source.parse().map_err(|_| "本机虚拟 IP 无效")?;
+        let targets = targets.into_iter().take(3)
+            .map(|target| target.parse::<Ipv4Addr>().map_err(|_| "内网设备 IP 无效".to_owned()))
+            .collect::<Result<Vec<_>, _>>()?;
+        if targets.is_empty() { return Err("没有可检测的内网设备".into()); }
+
+        return tauri::async_runtime::spawn_blocking(move || {
+            for target in targets {
+                let source_text = source.to_string();
+                let target_text = target.to_string();
+                let status = Command::new("ping.exe")
+                    .args(["-n", "1", "-w", "1000", "-S", source_text.as_str(), target_text.as_str()])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status().map_err(|error| format!("内网连通性检测失败：{error}"))?;
+                if status.success() { return Ok(true); }
+            }
+            Ok(false)
+        }).await.map_err(|error| format!("内网连通性检测任务失败：{error}"))?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (source, targets);
+        Err("内网连通性检测只支持 Windows".into())
+    }
 }
 
 #[tauri::command]
@@ -346,11 +386,36 @@ async fn start_profile(state: tauri::State<'_, AppState>, instance: String) -> R
 }
 
 #[tauri::command]
-async fn stop_profile(state: tauri::State<'_, AppState>, instance: String) -> Result<(), String> {
+async fn stop_profile(state: tauri::State<'_, AppState>, instance: String) -> Result<bool, String> {
     let engine = Arc::clone(&state.engine);
     let stopped = instance.clone();
-    run_engine(engine, move |engine| engine.stop(&stopped)).await?;
-    remember_connection(&instance, false)
+    #[cfg(windows)]
+    let stopped_all = {
+        let emergency = engine.remote_abort_handle()?;
+        let expected = emergency.clone();
+        let stop = run_engine(Arc::clone(&engine), move |engine| engine.stop_with_expected_remote(&stopped, expected));
+        match tokio::time::timeout(std::time::Duration::from_secs(15), stop).await {
+            Ok(result) => {
+                let stopped_all = emergency.as_ref().is_some_and(|handle| handle.has_exited());
+                if stopped_all { forget_connections()?; }
+                result?;
+                stopped_all
+            }
+            Err(_) => {
+                if let Some(handle) = emergency {
+                    tauri::async_runtime::spawn_blocking(move || handle.abort())
+                        .await.map_err(|error| format!("管理员后台恢复任务失败：{error}"))??;
+                    forget_connections()?;
+                    return Err("EasyTier 停止超时，已结束卡住的后台。请重新运行网络。".into());
+                }
+                return Err("EasyTier 停止超时；本地核心无响应，请重新启动 Kotier。".into());
+            }
+        }
+    };
+    #[cfg(not(windows))]
+    let stopped_all = { run_engine(engine, move |engine| engine.stop(&stopped)).await?; false };
+    if !stopped_all { remember_connection(&instance, false)?; }
+    Ok(stopped_all)
 }
 
 #[tauri::command]
@@ -399,6 +464,29 @@ async fn start_one_click(state: tauri::State<'_, AppState>, mode: String, code: 
 #[tauri::command]
 async fn stop_one_click(state: tauri::State<'_, AppState>) -> Result<(), String> {
     let engine = Arc::clone(&state.engine);
+    #[cfg(windows)]
+    {
+        let emergency = engine.remote_abort_handle()?;
+        let expected = emergency.clone();
+        let stop = run_engine(Arc::clone(&engine), move |engine| engine.stop_with_expected_remote("QtET-OneClick", expected));
+        match tokio::time::timeout(std::time::Duration::from_secs(15), stop).await {
+            Ok(result) => {
+                if emergency.as_ref().is_some_and(|handle| handle.has_exited()) { forget_connections()?; }
+                result?;
+            }
+            Err(_) => {
+                if let Some(handle) = emergency {
+                    tauri::async_runtime::spawn_blocking(move || handle.abort())
+                        .await.map_err(|error| format!("管理员后台恢复任务失败：{error}"))??;
+                    forget_connections()?;
+                    *state.one_click.lock().map_err(|_| "联机状态不可用")? = None;
+                    return Err("EasyTier 停止超时，已结束卡住的后台。请重新运行网络。".into());
+                }
+                return Err("EasyTier 停止超时；本地核心无响应，请重新启动 Kotier。".into());
+            }
+        }
+    }
+    #[cfg(not(windows))]
     run_engine(engine, |engine| engine.stop("QtET-OneClick")).await?;
     *state.one_click.lock().map_err(|_| "联机状态不可用")? = None;
     Ok(())
@@ -693,7 +781,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![snapshot, new_profile, save_profile, delete_profile, import_profile,
+        .invoke_handler(tauri::generate_handler![snapshot, probe_peers, new_profile, save_profile, delete_profile, import_profile,
             start_profile, stop_profile, save_favorites, start_one_click, stop_one_click,
             public_nodes, open_config_dir, open_project_site, open_project_repository, open_community_status,
             check_desktop_update, download_desktop_update, install_desktop_update, set_autostart, set_auto_reconnect, save_device_icons, exit_app])
