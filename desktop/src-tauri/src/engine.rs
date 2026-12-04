@@ -291,6 +291,15 @@ impl Engine {
         Ok(())
     }
 
+    #[cfg(windows)]
+    pub fn shutdown_remote(&self) -> Result<(), String> {
+        let abort = self.remote_abort_handle()?;
+        if let Ok(mut remote) = self.remote.try_lock() { *remote = None; }
+        if let Some(handle) = abort { handle.signal_abort()?; }
+        *self.remote_abort.lock().map_err(|_| "后台恢复锁不可用")? = None;
+        Ok(())
+    }
+
     fn stop_local(&self, instance: &str) -> Result<(), String> {
         // Stopping must not depend on collect_network_infos: that function
         // performs RPCs for every peer and may omit an unhealthy instance.

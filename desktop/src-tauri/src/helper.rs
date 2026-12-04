@@ -13,6 +13,7 @@ pub struct RemoteEngine {
 pub struct AbortHandle {
     watchdog: TcpStream,
     process: OwnedHandle,
+    job: Option<OwnedHandle>,
 }
 
 struct PendingProcess(Option<OwnedHandle>);
@@ -33,7 +34,10 @@ fn terminate_process(process: &OwnedHandle) -> Result<(), String> {
     let handle = process.as_raw_handle();
     if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 { return Ok(()); }
     if unsafe { TerminateProcess(handle, 1) } == 0 {
-        return Err(format!("管理员后台无法结束：{}", std::io::Error::last_os_error()));
+        // Windows returns access denied if the process finished during the race.
+        let error = std::io::Error::last_os_error();
+        if unsafe { WaitForSingleObject(handle, 1000) } == WAIT_OBJECT_0 { return Ok(()); }
+        return Err(format!("管理员后台无法结束：{error}"));
     }
     if unsafe { WaitForSingleObject(handle, 3000) } != WAIT_OBJECT_0 {
         return Err("管理员后台退出超时".into());
@@ -42,13 +46,22 @@ fn terminate_process(process: &OwnedHandle) -> Result<(), String> {
 }
 
 impl AbortHandle {
+    pub fn signal_abort(&self) -> Result<(), String> {
+        let mut signal = &self.watchdog;
+        let _ = signal.write_all(&[1]);
+        let _ = self.watchdog.shutdown(std::net::Shutdown::Both);
+        if let Some(job) = &self.job {
+            if unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(job.as_raw_handle(), 0) } == 0 { return Err(std::io::Error::last_os_error().to_string()); }
+        }
+        Ok(())
+    }
+
     pub fn abort(&self) -> Result<(), String> {
         use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
         if self.has_exited() { return Ok(()); }
         // The watchdog uses a separate socket, so a blocked FFI call cannot
         // hide a pending command from it.
-        let mut signal = &self.watchdog;
-        let _ = signal.write_all(&[1]);
+        self.signal_abort()?;
         if unsafe { WaitForSingleObject(self.process.as_raw_handle(), 3000) } == WAIT_OBJECT_0 {
             return Ok(());
         }
@@ -56,8 +69,9 @@ impl AbortHandle {
     }
 
     pub fn has_exited(&self) -> bool {
-        use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
-        unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+        use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::{GetExitCodeProcess, WaitForSingleObject}};
+        let mut code = 259;
+        unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) == WAIT_OBJECT_0 || (GetExitCodeProcess(self.process.as_raw_handle(), &mut code) != 0 && code != 259) }
     }
 
     #[cfg(test)]
@@ -121,24 +135,41 @@ pub fn launch(require_admin: bool) -> Result<RemoteEngine, String> {
     #[cfg(test)]
     let executable = PathBuf::from(std::env::var_os("KOTIER_TEST_HELPER_EXE")
         .ok_or("KOTIER_TEST_HELPER_EXE must point to the built desktop executable")?);
-    let path: Vec<u16> = executable.as_os_str().encode_wide().chain(Some(0)).collect();
     let elevated = crate::is_elevated();
-    let action: Vec<u16> = (if require_admin && !elevated { "runas" } else { "open" })
-        .encode_utf16().chain(Some(0)).collect();
-    let args: Vec<u16> = format!("--engine-helper={port}:{token}").encode_utf16().chain(Some(0)).collect();
-    let mut launch_info = SHELLEXECUTEINFOW::default();
-    launch_info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-    launch_info.fMask = SEE_MASK_NOCLOSEPROCESS;
-    launch_info.lpVerb = action.as_ptr();
-    launch_info.lpFile = path.as_ptr();
-    launch_info.lpParameters = args.as_ptr();
-    launch_info.nShow = SW_HIDE;
-    if unsafe { ShellExecuteExW(&mut launch_info) } == 0 {
-        return Err(format!("Windows 网络后台启动或授权未完成：{}", std::io::Error::last_os_error()));
-    }
-    if launch_info.hProcess.is_null() { return Err("无法记录管理员后台进程".into()); }
+    let argument = format!("--engine-helper={port}:{token}");
+    let handle = if !require_admin || elevated {
+        use std::{os::windows::process::CommandExt, process::{Command, Stdio}};
+        // A system service has no interactive shell; inherit its session and token.
+        let child = Command::new(&executable).arg(&argument)
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().map_err(|error| format!("网络后台启动失败：{error}"))?;
+        OwnedHandle::from(child)
+    } else {
+        let path: Vec<u16> = executable.as_os_str().encode_wide().chain(Some(0)).collect();
+        let action: Vec<u16> = "runas".encode_utf16().chain(Some(0)).collect();
+        let args: Vec<u16> = argument.encode_utf16().chain(Some(0)).collect();
+        let mut info = SHELLEXECUTEINFOW::default();
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = action.as_ptr(); info.lpFile = path.as_ptr(); info.lpParameters = args.as_ptr(); info.nShow = SW_HIDE;
+        if unsafe { ShellExecuteExW(&mut info) } == 0 { return Err(format!("Windows 网络后台启动或授权未完成：{}", std::io::Error::last_os_error())); }
+        if info.hProcess.is_null() { return Err("无法记录管理员后台进程".into()); }
+        unsafe { OwnedHandle::from_raw_handle(info.hProcess) }
+    };
     // Retaining the exact process handle prevents PID reuse from targeting another process.
-    let mut process = PendingProcess(Some(unsafe { OwnedHandle::from_raw_handle(launch_info.hProcess) }));
+    let mut process = PendingProcess(Some(handle));
+    let job = if !require_admin || elevated {
+        use windows_sys::Win32::System::JobObjects::*;
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() { return Err(std::io::Error::last_os_error().to_string()); }
+        let job = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if unsafe { SetInformationJobObject(job.as_raw_handle(), JobObjectExtendedLimitInformation, (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(), std::mem::size_of_val(&info) as u32) } == 0 ||
+            unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.handle().as_raw_handle()) } == 0 { return Err(std::io::Error::last_os_error().to_string()); }
+        Some(job)
+    } else { None };
     let deadline = Instant::now() + Duration::from_secs(90);
     let mut command_stream = None;
     let mut watchdog_stream = None;
@@ -173,7 +204,7 @@ pub fn launch(require_admin: bool) -> Result<RemoteEngine, String> {
             let watchdog = watchdog_stream.take().unwrap();
             watchdog.set_write_timeout(Some(Duration::from_secs(2))).map_err(|error| error.to_string())?;
             let reader = BufReader::new(stream.try_clone().map_err(|error| error.to_string())?);
-            let abort_handle = Arc::new(AbortHandle { watchdog, process: process.take() });
+            let abort_handle = Arc::new(AbortHandle { watchdog, process: process.take(), job });
             return Ok(RemoteEngine { reader, writer: stream, abort_handle, poisoned: false, elevated: elevated || require_admin });
         }
         if command_at.is_some_and(|started| started.elapsed() > Duration::from_secs(12)) {
@@ -200,11 +231,17 @@ pub fn run(argument: &str) -> Result<(), String> {
     parent_connection.flush().map_err(|error| error.to_string())?;
     // A separate socket keeps watchdog signals independent of command data.
     std::thread::spawn(move || {
+        let end_process = || unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            // ExitProcess can wait on a wedged DLL's detach handler. A stop or
+            // lost parent is an explicit abort and must terminate independently.
+            TerminateProcess(GetCurrentProcess(), 0);
+        };
         let mut byte = [0u8; 1];
         loop {
             match std::io::Read::read(&mut parent_connection, &mut byte) {
-                Ok(0) | Err(_) => std::process::exit(0),
-                Ok(_) if byte[0] == 1 => std::process::exit(0),
+                Ok(0) | Err(_) => { end_process(); break; }
+                Ok(_) if byte[0] == 1 => { end_process(); break; }
                 Ok(_) => {}
             }
         }

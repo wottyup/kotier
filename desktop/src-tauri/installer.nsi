@@ -836,6 +836,18 @@ Function un.onInit
 FunctionEnd
 
 Section Uninstall
+  ; Remove the independent boot service only during a real uninstall.
+  ${If} $UpdateMode <> 1
+    IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" 0 service_remove_done
+    ClearErrors
+    ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --service-uninstall' $0
+    ${IfThen} ${Errors} ${|} StrCpy $0 1 ${|}
+    ${If} $0 <> 0
+      MessageBox MB_ICONSTOP|MB_OK "无法停止或移除 Kotier 网络服务，请允许管理员提示后重试。"
+      Abort
+    ${EndIf}
+    service_remove_done:
+  ${EndIf}
 
   !ifmacrodef NSIS_HOOK_PREUNINSTALL
     !insertmacro NSIS_HOOK_PREUNINSTALL

@@ -3,6 +3,8 @@ mod connection;
 mod engine;
 #[cfg(windows)]
 mod helper;
+#[cfg(windows)]
+mod service;
 #[cfg(all(test, windows))]
 mod engine_recovery_tests;
 
@@ -246,6 +248,8 @@ struct Snapshot {
     data_directory: String,
     autostart: bool,
     auto_reconnect: bool,
+    #[cfg(windows)]
+    service: service::Status,
     one_click: Option<Value>,
     resume_error: Option<String>,
 }
@@ -255,14 +259,28 @@ async fn snapshot(state: tauri::State<'_, AppState>) -> Result<Snapshot, String>
     let engine = Arc::clone(&state.engine);
     let one_click = state.one_click.lock().map_err(|_| "联机状态不可用")?.clone();
     let resume_error = state.resume_error.lock().map_err(|_| "网络恢复状态不可用")?.clone();
-    let (available, runtime) = run_engine(engine, |engine| {
+    #[cfg(windows)]
+    let service_status = service::status();
+    #[cfg(not(windows))]
+    let service_status = ();
+    #[cfg(windows)]
+    let service_enabled = service_status.installed;
+    #[cfg(not(windows))]
+    let service_enabled = false;
+    let (available, runtime, resume_error, service_status, one_click) = run_engine(engine, move |engine| {
+        #[cfg(windows)]
+        if service_enabled {
+            let mut service_status = service_status;
+            let (available, runtime, error, room) = service::snapshot(&mut service_status);
+            return Ok((available, runtime, error, service_status, room));
+        }
         let available = engine.available();
         let runtime = if available { engine.collect()? } else {
             #[cfg(windows)]
             if engine.using_remote() { return Err("管理员后台无响应，请重新运行网络".into()); }
             Map::new()
         };
-        Ok((available, runtime))
+        Ok((available, runtime, resume_error, service_status, one_click))
     }).await?;
     Ok(Snapshot {
         profiles: config::load("networks.json")?,
@@ -273,6 +291,8 @@ async fn snapshot(state: tauri::State<'_, AppState>) -> Result<Snapshot, String>
         data_directory: config::data_dir()?.display().to_string(),
         autostart: autostart_enabled(),
         auto_reconnect: reconnect_enabled()?,
+        #[cfg(windows)]
+        service: service_status,
         one_click,
         resume_error,
     })
@@ -317,9 +337,15 @@ async fn probe_peers(source: String, targets: Vec<String>) -> Result<bool, Strin
 fn new_profile() -> Value { config::new_profile() }
 
 #[tauri::command]
-fn save_profile(profile: Value) -> Result<(), String> {
+async fn save_profile(profile: Value) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || persist_profile(profile)).await.map_err(|error| error.to_string())?
+}
+
+fn persist_profile(profile: Value) -> Result<(), String> {
     let name = config::field(&profile, "instance_name");
     if name.is_empty() || config::field(&profile, "network_name").trim().is_empty() { return Err("请填写网络名称和实例 ID".into()); }
+    #[cfg(windows)]
+    if service::enabled()? { service::request("save", profile.clone())?; }
     let mut profiles = config::load("networks.json")?;
     if let Some(index) = profiles.iter().position(|entry| config::field(entry, "instance_name") == name) { profiles[index] = profile; }
     else { profiles.push(profile); }
@@ -330,22 +356,31 @@ fn save_profile(profile: Value) -> Result<(), String> {
 async fn delete_profile(state: tauri::State<'_, AppState>, instance: String) -> Result<(), String> {
     let engine = Arc::clone(&state.engine);
     let checked_instance = instance.clone();
-    let active = run_engine(engine, move |engine| Ok(engine.active_instances()?.contains(&checked_instance))).await?;
+    let active = run_engine(engine, move |engine| {
+        #[cfg(windows)]
+        if service::enabled()? {
+            let active = service::request("instances", Value::Null)?;
+            return Ok(active.as_array().is_some_and(|names| names.iter().any(|name| name.as_str() == Some(checked_instance.as_str()))));
+        }
+        Ok(engine.active_instances()?.contains(&checked_instance))
+    }).await?;
     if active { return Err("请先停止网络，再删除配置".into()); }
     let mut profiles = config::load("networks.json")?;
     profiles.retain(|profile| config::field(profile, "instance_name") != instance);
+    #[cfg(windows)]
+    if service::enabled()? { service::request("delete", json!(instance))?; }
     config::save("networks.json", &profiles)?;
     remember_connection(&instance, false)
 }
 
 #[tauri::command]
-fn import_profile(contents: String) -> Result<(), String> {
+async fn import_profile(contents: String) -> Result<(), String> {
     let mut profile = config::import_profile(&contents)?;
     let profiles = config::load("networks.json")?;
     if profiles.iter().any(|entry| config::field(entry, "instance_name") == config::field(&profile, "instance_name")) {
         profile["instance_name"] = config::new_profile()["instance_name"].clone();
     }
-    save_profile(profile)
+    save_profile(profile).await
 }
 
 #[tauri::command]
@@ -355,6 +390,8 @@ async fn start_profile(state: tauri::State<'_, AppState>, instance: String) -> R
     let engine = Arc::clone(&state.engine);
     let toml = config::to_toml(&profile);
     run_engine(engine, move |engine| {
+        #[cfg(windows)]
+        if service::enabled()? { service::request("start", profile)?; return Ok(()); }
         if engine.active_instances()?.contains(&"QtET-OneClick".to_owned()) {
             return Err("请先关闭联机房间，再运行其他网络".into());
         }
@@ -396,7 +433,19 @@ async fn stop_engine(engine: Arc<Engine>, instance: String) -> Result<bool, Stri
 
 #[tauri::command]
 async fn stop_profile(state: tauri::State<'_, AppState>, instance: String) -> Result<bool, String> {
-    let stopped_all = stop_engine(Arc::clone(&state.engine), instance.clone()).await?;
+    #[cfg(windows)]
+    let service_enabled = service::enabled()?;
+    #[cfg(not(windows))]
+    let service_enabled = false;
+    let stopped_all = if service_enabled {
+        #[cfg(windows)]
+        {
+            let instance = instance.clone();
+            run_engine(Arc::clone(&state.engine), move |_| service::request("stop", json!(instance)).map(|value| value.as_bool().unwrap_or(false))).await?
+        }
+        #[cfg(not(windows))]
+        { false }
+    } else { stop_engine(Arc::clone(&state.engine), instance.clone()).await? };
     if stopped_all {
         forget_connections()?;
         *state.one_click.lock().map_err(|_| "联机状态不可用")? = None;
@@ -438,6 +487,8 @@ async fn start_one_click(state: tauri::State<'_, AppState>, mode: String, code: 
     let engine = Arc::clone(&state.engine);
     let toml = config::to_toml(&profile);
     run_engine(engine, move |engine| {
+        #[cfg(windows)]
+        if service::enabled()? { service::request("start_room", profile)?; return Ok(()); }
         if !engine.active_instances()?.is_empty() { return Err("请先停止其他网络实例，再使用联机房间".into()); }
         engine.start(&toml)
     }).await?;
@@ -448,7 +499,17 @@ async fn start_one_click(state: tauri::State<'_, AppState>, mode: String, code: 
 
 #[tauri::command]
 async fn stop_one_click(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    if stop_engine(Arc::clone(&state.engine), "QtET-OneClick".to_owned()).await? { forget_connections()?; }
+    #[cfg(windows)]
+    let service_mode = service::enabled()?;
+    #[cfg(not(windows))]
+    let service_mode = false;
+    let stopped_all = if service_mode {
+        #[cfg(windows)]
+        { run_engine(Arc::clone(&state.engine), |_| service::request("stop", json!("QtET-OneClick")).map(|value| value.as_bool().unwrap_or(false))).await? }
+        #[cfg(not(windows))]
+        { false }
+    } else { stop_engine(Arc::clone(&state.engine), "QtET-OneClick".to_owned()).await? };
+    if stopped_all { forget_connections()?; }
     *state.one_click.lock().map_err(|_| "联机状态不可用")? = None;
     Ok(())
 }
@@ -588,6 +649,7 @@ fn autostart_enabled() -> bool { false }
 #[tauri::command]
 fn set_autostart(enabled: bool) -> Result<(), String> {
     #[cfg(windows)] {
+        if enabled && service::enabled()? { return Err("服务模式已负责开机组网，无需启动 GUI；请先关闭服务模式再启用此项".into()); }
         use winreg::{enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE}, RegKey};
         let (key, _) = RegKey::predef(HKEY_CURRENT_USER).create_subkey_with_flags(r"Software\Microsoft\Windows\CurrentVersion\Run", KEY_READ | KEY_WRITE)
             .map_err(|error| error.to_string())?;
@@ -607,6 +669,8 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
 
 #[tauri::command]
 async fn set_auto_reconnect(state: tauri::State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    if service::enabled()? { return Err("服务模式会自动恢复网络，请在网络页面启停配置".into()); }
     if enabled {
         if !autostart_enabled() { return Err("请先启用开机启动".into()); }
         // Also upgrades a legacy Run entry that did not include --login-start.
@@ -624,6 +688,19 @@ async fn set_auto_reconnect(state: tauri::State<'_, AppState>, enabled: bool) ->
 
 #[tauri::command]
 fn exit_app(app: tauri::AppHandle) { app.exit(0); }
+
+#[tauri::command]
+async fn set_service_mode(state: tauri::State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        service::set_mode(Arc::clone(&state.engine), enabled).await?;
+        *state.one_click.lock().map_err(|_| "联机状态不可用")? = None;
+        *state.resume_error.lock().map_err(|_| "网络恢复状态不可用")? = None;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    { let _ = (state, enabled); Err("服务模式仅支持 Windows".into()) }
+}
 
 #[cfg(windows)]
 fn restore_saved_networks(app: tauri::AppHandle, instances: Vec<String>) {
@@ -652,6 +729,7 @@ fn restore_saved_networks(app: tauri::AppHandle, instances: Vec<String>) {
 #[cfg(windows)]
 fn restore_on_login(app: tauri::AppHandle) {
     let result = (|| -> Result<(), String> {
+        if service::enabled()? { return Ok(()); }
         if !reconnect_enabled()? { return Ok(()); }
         let profiles = config::load("networks.json")?;
         let mut instances = Vec::new();
@@ -671,6 +749,11 @@ fn restore_on_login(app: tauri::AppHandle) {
 }
 
 pub fn run() {
+    #[cfg(windows)]
+    if let Some(result) = service::entry() {
+        if let Err(error) = result { eprintln!("Kotier 网络服务：{error}"); std::process::exit(1); }
+        return;
+    }
     #[cfg(windows)]
     if let Some(argument) = std::env::args().find_map(|argument| argument.strip_prefix("--engine-helper=").map(str::to_owned)) {
         if let Err(error) = helper::run(&argument) { eprintln!("Kotier 管理员后台退出：{error}"); }
@@ -731,7 +814,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![snapshot, probe_peers, new_profile, save_profile, delete_profile, import_profile,
             start_profile, stop_profile, save_favorites, start_one_click, stop_one_click,
             public_nodes, open_config_dir, open_project_site, open_project_repository, open_community_status,
-            check_desktop_update, download_desktop_update, install_desktop_update, set_autostart, set_auto_reconnect, save_device_icons, exit_app])
+            check_desktop_update, download_desktop_update, install_desktop_update, set_autostart, set_auto_reconnect, set_service_mode, save_device_icons, exit_app])
         .run(tauri::generate_context!())
         .expect("Kotier 启动失败");
 }

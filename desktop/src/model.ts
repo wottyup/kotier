@@ -22,6 +22,7 @@ export type Snapshot = {
   data_directory: string
   autostart: boolean
   auto_reconnect: boolean
+  service?: { installed: boolean; running: boolean; state: string; error?: string | null }
   one_click: { mode: 'host' | 'guest'; code: string; network: string } | null
   resume_error?: string | null
 }
@@ -81,6 +82,7 @@ export function formatSpeed(value: number): string {
 
 export const demoSnapshot: Snapshot = {
   core_available: false, data_directory: '', autostart: false, auto_reconnect: false, one_click: null,
+  service: { installed: false, running: false, state: '未启用' },
   device_icons: {},
   favorites: [{ name: '默认入口', url: 'tcp://225284.xyz:11010' }],
   profiles: [{ instance_name: 'preview', network_label: '我的内网', network_name: 'kotier-home', network_secret: '', hostname: 'DESKTOP-KOTIER', dhcp: true,

@@ -56,6 +56,7 @@ export async function stopOneClick(): Promise<void> { if (!isDesktop) unsupporte
 export async function publicNodes(): Promise<PublicNode[]> { if (!isDesktop) return []; return invoke<PublicNode[]>('public_nodes') }
 export async function setAutostart(enabled: boolean): Promise<void> { if (!isDesktop) unsupported(); return invoke('set_autostart', { enabled }) }
 export async function setAutoReconnect(enabled: boolean): Promise<void> { if (!isDesktop) unsupported(); return invoke('set_auto_reconnect', { enabled }) }
+export async function setServiceMode(enabled: boolean): Promise<void> { if (!isDesktop) unsupported(); return invoke('set_service_mode', { enabled }) }
 export async function exitApp(): Promise<void> { if (!isDesktop) unsupported(); return invoke('exit_app') }
 export async function openConfigDir(): Promise<void> { if (!isDesktop) unsupported(); return invoke('open_config_dir') }
 export async function openProjectSite(): Promise<void> { if (!isDesktop) { window.open('https://k.wotty.app', '_blank', 'noopener'); return }; return invoke('open_project_site') }

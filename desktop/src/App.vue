@@ -252,7 +252,7 @@ async function refresh() {
     if (stopRequested || generation !== snapshotGeneration) return
     const now = Date.now()
     lastSnapshotAt = now
-    snapshotStale.value = false
+    snapshotStale.value = !!next.service?.error
     helperExited.value = false
     const nextTraffic: Record<string, { down: number; up: number }> = {}
     const currentPeers = new Map<string, { rx: number; tx: number }>()
@@ -625,6 +625,14 @@ async function toggleAutoReconnect() {
   if (!data.value) return
   await perform(data.value.auto_reconnect ? '关闭自动回连' : '启用自动回连', () => api.setAutoReconnect(!data.value!.auto_reconnect))
 }
+async function toggleServiceMode() {
+  if (!data.value) return
+  const enabled = !data.value.service?.installed
+  await perform(enabled ? '启用服务模式' : '关闭服务模式', () => api.setServiceMode(enabled))
+}
+async function startService() {
+  await perform('启动网络服务', () => api.setServiceMode(true))
+}
 async function exitApp() {
   if (busy.value) return
   try { await api.exitApp() }
@@ -776,7 +784,10 @@ async function openCommunityStatus() {
 
         <template v-else><section class="section-panel setting-panel settings-card"><h2>设置</h2><div class="setting-row theme-row"><div><strong>外观</strong><p>切换界面主题；深色模式采用纯黑背景和深蓝灰模块。</p></div><label class="check-row"><input type="checkbox" :checked="darkMode" @change="toggleTheme" /><span>{{ darkMode ? '深色模式' : '浅色模式' }}</span></label></div><div class="setting-row version-row"><div><strong>版本</strong></div><span class="version-tag">{{ appVersion }}</span></div><p class="settings-description">使用 EasyTier Rust FFI 核心。网络配置与 Android 端的 JSON 字段兼容；Windows 由 EasyTier 核心管理 TUN。</p>
           <div class="setting-row update-row"><div><strong>检测更新</strong><p role="status">{{ updateStatus }}</p></div><div class="update-actions"><button v-if="updateInfo && !updateDownloaded" class="button secondary" :disabled="updateDownloading" @click="downloadUpdate"><RefreshCw v-if="updateDownloading" :size="15" class="spinning" /><FileDown v-else :size="15" />{{ updateDownloading ? '正在下载…' : '下载更新' }}</button><button v-if="updateDownloaded" class="button primary" :disabled="updateInstalling" @click="installUpdate"><Download v-if="!updateInstalling" :size="15" />{{ updateInstalling ? '正在启动安装…' : '安装并重启' }}</button><button class="button secondary" :disabled="updateChecking || updateDownloading || updateInstalling" @click="checkForUpdates"><RefreshCw :size="15" :class="{ spinning: updateChecking }" />{{ updateChecking ? '正在检查…' : '检测更新' }}</button></div></div>
-          <div class="setting-row setting-path"><div><strong>配置目录</strong><p>{{ data?.data_directory || '浏览器预览不会读取本机配置' }}</p></div><button class="button secondary" @click="perform('打开配置目录', api.openConfigDir)">打开配置目录</button></div><div class="setting-row autostart-row"><div><strong>开机启动</strong><p>登录 Windows 后打开 Kotier。</p></div><label class="check-row"><input type="checkbox" :checked="!!data?.autostart" :disabled="!!busy" @change="toggleAutostart()" />开机启动</label></div><div class="setting-row autostart-row"><div><strong>自动回连</strong><p>登录后恢复上次主动连接的网络；手动断开后不再恢复。使用虚拟网卡时可能需要允许 Windows 管理员提示。</p></div><label class="check-row"><input type="checkbox" :checked="!!data?.auto_reconnect" :disabled="!!busy || !data?.autostart" @change="toggleAutoReconnect()" />自动回连</label></div><p class="settings-footnote">网络运行期间断线时，EasyTier 核心会尝试重连。</p><div class="setting-row site-row"><div><strong>项目网站</strong></div><button class="button link-action" @click="api.openProjectSite()">打开项目网站<Share2 :size="15" /></button></div></section>
+          <div class="setting-row setting-path"><div><strong>配置目录</strong><p>{{ data?.data_directory || '浏览器预览不会读取本机配置' }}</p></div><button class="button secondary" @click="perform('打开配置目录', api.openConfigDir)">打开配置目录</button></div>
+          <div class="setting-row autostart-row"><div><strong>服务模式</strong><p>开机自动恢复已连接的网络，无需登录 Windows 或启动 GUI；退出窗口后网络继续运行。</p><p v-if="data?.service?.installed" role="status">服务{{ data.service.state }}<span v-if="data.service.error"> · {{ data.service.error }}</span></p><p v-else>先运行需要开机恢复的网络，再启用此项；首次设置需要管理员授权。</p></div><div class="row-actions"><button v-if="data?.service?.installed && !data.service.running" class="button secondary" :disabled="!!busy" @click="startService">启动服务</button><label class="check-row"><input type="checkbox" :checked="!!data?.service?.installed" :disabled="!!busy || !api.isDesktop" @change="toggleServiceMode" />服务模式</label></div></div>
+          <div class="setting-row autostart-row"><div><strong>开机启动 GUI</strong><p>{{ data?.service?.installed ? '服务已负责开机组网，GUI 可在需要管理网络时手动打开。' : '登录 Windows 后打开 Kotier。' }}</p></div><label class="check-row"><input type="checkbox" :checked="!!data?.autostart" :disabled="!!busy || !!data?.service?.installed" @change="toggleAutostart()" />开机启动 GUI</label></div>
+          <div class="setting-row autostart-row"><div><strong>自动回连</strong><p>{{ data?.service?.installed ? '服务会在开机时恢复已连接的网络；手动断开后不再恢复。' : '登录后恢复上次主动连接的网络；手动断开后不再恢复。使用虚拟网卡时可能需要允许 Windows 管理员提示。' }}</p></div><label class="check-row"><input type="checkbox" :checked="!!data?.auto_reconnect || !!data?.service?.installed" :disabled="!!busy || !data?.autostart || !!data?.service?.installed" @change="toggleAutoReconnect()" />自动回连</label></div><p class="settings-footnote">网络运行期间断线时，EasyTier 核心会尝试重连。</p><div class="setting-row site-row"><div><strong>项目网站</strong></div><button class="button link-action" @click="api.openProjectSite()">打开项目网站<Share2 :size="15" /></button></div></section>
           <section class="about-card" aria-labelledby="about-title"><img class="about-logo" src="/app-logo.png" alt="Kotier 应用图标" /><h2 id="about-title">Kotier</h2><div class="about-description"><span>Kiss 流过万重墙，</span><span>One 坐标连线长。</span><span>Tunnel 凿穿千门锁，</span><span>Inside 灯火不熄光。</span><span>Every 端口皆相认，</span><span>Road 通向咫尺旁。</span></div><div class="about-project"><strong>GitHub 项目地址</strong><a href="https://github.com/wottyup/kotier" @click.prevent="api.openProjectRepository()">https://github.com/wottyup/kotier</a></div></section>
         </template>
       </div>
