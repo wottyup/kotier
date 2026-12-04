@@ -2,7 +2,7 @@ use libloading::Library;
 use serde_json::{Map, Value};
 use std::{collections::HashSet, ffi::{c_char, CStr, CString}, path::PathBuf, sync::Mutex};
 #[cfg(windows)]
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 #[cfg(windows)]
 use crate::helper::{self, AbortHandle, RemoteEngine};
 
@@ -25,10 +25,21 @@ pub struct Engine {
     remote: Mutex<Option<RemoteEngine>>,
     #[cfg(windows)]
     remote_abort: Mutex<Option<Arc<AbortHandle>>>,
+    #[cfg(windows)]
+    isolated: bool,
+    #[cfg(windows)]
+    remote_configs: Mutex<BTreeMap<String, String>>,
 }
 
 impl Engine {
     pub fn new(path: PathBuf) -> Self {
+        let mut engine = Self::local(path);
+        #[cfg(windows)]
+        { engine.isolated = true; }
+        engine
+    }
+
+    pub(crate) fn local(path: PathBuf) -> Self {
         Self {
             library: Mutex::new(None), path,
             active_instances: Mutex::new(HashSet::new()),
@@ -36,44 +47,51 @@ impl Engine {
             remote: Mutex::new(None),
             #[cfg(windows)]
             remote_abort: Mutex::new(None),
+            #[cfg(windows)]
+            isolated: false,
+            #[cfg(windows)]
+            remote_configs: Mutex::new(BTreeMap::new()),
         }
     }
 
     #[cfg(windows)]
-    pub fn ensure_elevated(&self) -> Result<bool, String> {
-        let mut remote = self.remote.lock().map_err(|_| "管理员后台锁不可用")?;
+    fn prepare_remote(&self, remote: &mut Option<RemoteEngine>, require_admin: bool) -> Result<(), String> {
+        let mut configs = self.remote_configs.lock().map_err(|_| "网络恢复配置不可用")?;
         if remote.as_ref().is_some_and(RemoteEngine::has_exited) {
             *remote = None;
             *self.remote_abort.lock().map_err(|_| "管理员后台恢复锁不可用")? = None;
+            configs.clear();
         }
         if let Some(connection) = remote.as_mut() {
-            if !connection.is_poisoned() && connection.request("available", None).is_ok() { return Ok(false); }
-            let result = connection.abort();
+            if connection.is_poisoned() {
+                return Err("网络后台状态通道已超时，请先关闭网络后重试".into());
+            }
+            if !require_admin || connection.is_elevated() { return Ok(()); }
+
+            // Obtain elevation before stopping an existing no-TUN session, so
+            // cancelling UAC leaves that session running. Only the helper loads FFI.
+            let mut replacement = helper::launch(true)?;
+            if let Err(error) = connection.abort() {
+                let _ = replacement.abort();
+                return Err(error);
+            }
             *remote = None;
             *self.remote_abort.lock().map_err(|_| "管理员后台恢复锁不可用")? = None;
-            result?;
+            for config in configs.values() {
+                if let Err(error) = replacement.request("start", Some(config)) {
+                    let _ = replacement.abort();
+                    configs.clear();
+                    return Err(format!("恢复已运行网络失败：{error}"));
+                }
+            }
+            *self.remote_abort.lock().map_err(|_| "管理员后台恢复锁不可用")? = Some(replacement.abort_handle());
+            *remote = Some(replacement);
+            return Ok(());
         }
-        let connection = helper::launch()?;
+        let connection = helper::launch(require_admin)?;
         *self.remote_abort.lock().map_err(|_| "管理员后台恢复锁不可用")? = Some(connection.abort_handle());
-        // Existing local no-TUN instances remain active until the caller
-        // restores them in the helper, then explicitly stops local copies.
         *remote = Some(connection);
-        Ok(true)
-    }
-
-    #[cfg(windows)]
-    pub fn local_instances(&self) -> Result<Vec<String>, String> {
-        Ok(self.active_instances.lock().map_err(|_| "网络实例记录不可用")?.iter().cloned().collect())
-    }
-
-    #[cfg(windows)]
-    pub fn stop_local_instance(&self, instance: &str) -> Result<(), String> {
-        self.stop_local(instance)
-    }
-
-    #[cfg(windows)]
-    pub fn start_local_instance(&self, config: &str) -> Result<(), String> {
-        self.start_local(config)
+        Ok(())
     }
 
     fn collect_local(&self) -> Result<Map<String, Value>, String> {
@@ -110,6 +128,8 @@ impl Engine {
     }
 
     fn with_library<T>(&self, action: impl FnOnce(&Library) -> Result<T, String>) -> Result<T, String> {
+        #[cfg(windows)]
+        if self.isolated { return Err("EasyTier 核心只能在独立后台运行".into()); }
         let mut guard = self.library.lock().map_err(|_| "EasyTier 核心锁不可用".to_string())?;
         if guard.is_none() {
             let lib = unsafe { Library::new(&self.path) }.map_err(|error| format!("EasyTier 核心加载失败：{error}"))?;
@@ -133,14 +153,7 @@ impl Engine {
 
     pub fn available(&self) -> bool {
         #[cfg(windows)]
-        if let Ok(mut remote) = self.remote.lock() {
-            if remote.as_ref().is_some_and(|connection| connection.has_exited() || connection.is_poisoned()) { return false; }
-            if let Some(remote) = remote.as_mut() {
-                return remote.request("available", None)
-                    .and_then(|value| value.as_bool().ok_or("后台状态无效".into()))
-                    .unwrap_or(false);
-            }
-        }
+        if self.isolated { return self.path.is_file(); }
         self.with_library(|_| Ok(())).is_ok()
     }
 
@@ -154,45 +167,47 @@ impl Engine {
         Ok(self.remote_abort.lock().map_err(|_| "管理员后台恢复锁不可用")?.clone())
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_core_loaded_in_window(&self) -> bool { self.library.lock().unwrap().is_some() }
+
     pub fn collect(&self) -> Result<Map<String, Value>, String> {
         #[cfg(windows)]
-        {
+        if self.isolated {
             let mut remote = self.remote.lock().map_err(|_| "管理员后台锁不可用")?;
-            if remote.as_ref().is_some_and(|connection| connection.has_exited() || connection.is_poisoned()) {
-                return Err("管理员后台已退出，网络连接状态已失效；请关闭网络后重试".into());
-            }
+            if remote.as_ref().is_some_and(RemoteEngine::has_exited) { return Err("管理员后台已退出，网络连接状态已失效；请关闭网络后重试".into()); }
+            if remote.as_ref().is_some_and(RemoteEngine::is_poisoned) { return Err("网络后台无响应，请关闭网络后重试".into()); }
             if let Some(connection) = remote.as_mut() {
                 return serde_json::from_value(connection.request("collect", None)?).map_err(|error| error.to_string());
             }
+            return Ok(Map::new());
         }
         self.collect_local()
     }
 
     pub fn active_instances(&self) -> Result<Vec<String>, String> {
         #[cfg(windows)]
-        {
-            let mut remote = self.remote.lock().map_err(|_| "管理员后台锁不可用")?;
-            if remote.as_ref().is_some_and(|connection| connection.has_exited() || connection.is_poisoned()) {
-                return Err("管理员后台已退出，请先关闭旧网络".into());
-            }
-            if let Some(connection) = remote.as_mut() {
-                return serde_json::from_value(connection.request("instances", None)?).map_err(|error| error.to_string());
-            }
+        if self.isolated {
+            return Ok(self.remote_configs.lock().map_err(|_| "网络恢复配置不可用")?.keys().cloned().collect());
         }
         Ok(self.active_instances.lock().map_err(|_| "网络实例记录不可用")?.iter().cloned().collect())
     }
 
     pub fn start(&self, config: &str) -> Result<(), String> {
         #[cfg(windows)]
-        {
+        if self.isolated {
+            let parsed: toml::Value = config.parse().map_err(|error| format!("网络配置解析失败：{error}"))?;
+            let name = parsed.get("instance_name").and_then(toml::Value::as_str)
+                .filter(|name| !name.is_empty()).ok_or("网络实例名称缺失")?.to_owned();
+            let require_admin = !parsed.get("flags").and_then(|flags| flags.get("no_tun"))
+                .and_then(toml::Value::as_bool).unwrap_or(false);
             let mut remote = self.remote.lock().map_err(|_| "管理员后台锁不可用")?;
-            if remote.as_ref().is_some_and(|connection| connection.has_exited() || connection.is_poisoned()) {
-                return Err("管理员后台已退出，请先关闭旧网络".into());
-            }
+            self.prepare_remote(&mut remote, require_admin)?;
             if let Some(connection) = remote.as_mut() {
                 connection.request("start", Some(config))?;
+                self.remote_configs.lock().map_err(|_| "网络恢复配置不可用")?.insert(name, config.to_owned());
                 return Ok(());
             }
+            return Err("网络后台启动失败".into());
         }
         self.start_local(config)
     }
@@ -225,7 +240,7 @@ impl Engine {
 
     #[cfg(windows)]
     pub fn stop_with_expected_remote(&self, instance: &str, expected: Option<Arc<AbortHandle>>) -> Result<(), String> {
-        {
+        if self.isolated {
             let mut remote = self.remote.lock().map_err(|_| "管理员后台锁不可用")?;
             let current = remote.as_ref().map(RemoteEngine::abort_handle);
             if !matches!((&expected, &current), (None, None)) &&
@@ -235,31 +250,45 @@ impl Engine {
             if remote.as_ref().is_some_and(RemoteEngine::has_exited) {
                 *remote = None;
                 *self.remote_abort.lock().map_err(|_| "管理员后台恢复锁不可用")? = None;
-                return Err("管理员后台已退出，旧网络连接已失效".into());
+                self.remote_configs.lock().map_err(|_| "网络恢复配置不可用")?.clear();
+                return Ok(());
             }
             if remote.as_ref().is_some_and(RemoteEngine::is_poisoned) {
-                let connection = remote.take().unwrap();
-                let result = connection.abort();
+                remote.as_ref().unwrap().abort()?;
+                *remote = None;
                 *self.remote_abort.lock().map_err(|_| "管理员后台恢复锁不可用")? = None;
-                result?;
-                return Err("管理员后台状态通道已超时，已结束异常的管理员后台。请重新运行网络。".into());
+                self.remote_configs.lock().map_err(|_| "网络恢复配置不可用")?.clear();
+                return Ok(());
             }
             if let Some(connection) = remote.as_mut() {
                 let result = connection.request("stop", Some(instance));
                 if let Err(error) = &result {
                     if !connection.is_poisoned() { return Err(error.clone()); }
-                    let error = error.clone();
-                    let abort_result = connection.abort();
+                    connection.abort()?;
                     *remote = None;
                     *self.remote_abort.lock().map_err(|_| "管理员后台恢复锁不可用")? = None;
-                    abort_result?;
-                    return Err(format!("EasyTier 核心停止失败，已结束异常的管理员后台：{error}。请重新运行网络。"));
+                    self.remote_configs.lock().map_err(|_| "网络恢复配置不可用")?.clear();
+                    return Ok(());
                 }
                 result?;
+                self.remote_configs.lock().map_err(|_| "网络恢复配置不可用")?.remove(instance);
                 return Ok(());
             }
+            return Ok(());
         }
         self.stop_local(instance)
+    }
+
+    #[cfg(windows)]
+    pub fn clear_stopped_remote(&self, expected: &Arc<AbortHandle>) -> Result<(), String> {
+        if !expected.has_exited() { return Err("网络后台仍未退出，请稍后重试".into()); }
+        let mut remote = self.remote.lock().map_err(|_| "管理员后台锁不可用")?;
+        if remote.as_ref().is_some_and(|connection| Arc::ptr_eq(&connection.abort_handle(), expected)) {
+            *remote = None;
+            *self.remote_abort.lock().map_err(|_| "管理员后台恢复锁不可用")? = None;
+            self.remote_configs.lock().map_err(|_| "网络恢复配置不可用")?.clear();
+        }
+        Ok(())
     }
 
     fn stop_local(&self, instance: &str) -> Result<(), String> {

@@ -3,6 +3,8 @@ mod connection;
 mod engine;
 #[cfg(windows)]
 mod helper;
+#[cfg(all(test, windows))]
+mod engine_recovery_tests;
 
 use engine::Engine;
 use serde::Serialize;
@@ -350,71 +352,56 @@ fn import_profile(contents: String) -> Result<(), String> {
 async fn start_profile(state: tauri::State<'_, AppState>, instance: String) -> Result<(), String> {
     let profiles = config::load("networks.json")?;
     let profile = profiles.iter().find(|entry| config::field(entry, "instance_name") == instance).cloned().ok_or("找不到网络配置")?;
-    #[cfg(windows)]
-    if !config::flag(&profile, "no_tun", false) && !is_elevated() {
-        let engine = Arc::clone(&state.engine);
-        let previous_profiles = profiles;
-        run_engine(engine, move |engine| {
-            if engine.local_instances()?.contains(&"QtET-OneClick".to_owned()) {
-                return Err("请先关闭联机房间，再运行其他网络".into());
-            }
-            if engine.ensure_elevated()? {
-                for name in engine.local_instances()? {
-                    if let Some(profile) = previous_profiles.iter().find(|profile| config::field(profile, "instance_name") == name) {
-                        engine.stop_local_instance(&name)?;
-                        let toml = config::to_toml(profile);
-                        if let Err(error) = engine.start(&toml) {
-                            let _ = engine.start_local_instance(&toml);
-                            return Err(format!("恢复已运行网络失败：{error}"));
-                        }
-                    }
-                }
-            }
-            if engine.active_instances()?.iter().any(|name| name == config::field(&profile, "instance_name")) { Ok(()) }
-            else { engine.start(&config::to_toml(&profile)) }
-        }).await?;
-        remember_connection(&instance, true)?;
-        *state.resume_error.lock().map_err(|_| "网络恢复状态不可用")? = None;
-        return Ok(());
-    }
     let engine = Arc::clone(&state.engine);
     let toml = config::to_toml(&profile);
-    run_engine(engine, move |engine| engine.start(&toml)).await?;
+    run_engine(engine, move |engine| {
+        if engine.active_instances()?.contains(&"QtET-OneClick".to_owned()) {
+            return Err("请先关闭联机房间，再运行其他网络".into());
+        }
+        engine.start(&toml)
+    }).await?;
     remember_connection(&instance, true)?;
     *state.resume_error.lock().map_err(|_| "网络恢复状态不可用")? = None;
     Ok(())
 }
 
-#[tauri::command]
-async fn stop_profile(state: tauri::State<'_, AppState>, instance: String) -> Result<bool, String> {
-    let engine = Arc::clone(&state.engine);
-    let stopped = instance.clone();
+async fn stop_engine(engine: Arc<Engine>, instance: String) -> Result<bool, String> {
     #[cfg(windows)]
     let stopped_all = {
         let emergency = engine.remote_abort_handle()?;
         let expected = emergency.clone();
-        let stop = run_engine(Arc::clone(&engine), move |engine| engine.stop_with_expected_remote(&stopped, expected));
+        let stop = run_engine(Arc::clone(&engine), move |engine| engine.stop_with_expected_remote(&instance, expected));
         match tokio::time::timeout(std::time::Duration::from_secs(15), stop).await {
             Ok(result) => {
                 let stopped_all = emergency.as_ref().is_some_and(|handle| handle.has_exited());
-                if stopped_all { forget_connections()?; }
                 result?;
                 stopped_all
             }
             Err(_) => {
                 if let Some(handle) = emergency {
-                    tauri::async_runtime::spawn_blocking(move || handle.abort())
-                        .await.map_err(|error| format!("管理员后台恢复任务失败：{error}"))??;
-                    forget_connections()?;
-                    return Err("EasyTier 停止超时，已结束卡住的后台。请重新运行网络。".into());
+                    run_engine(engine, move |engine| {
+                        handle.abort()?;
+                        engine.clear_stopped_remote(&handle)
+                    }).await?;
+                    return Ok(true);
                 }
-                return Err("EasyTier 停止超时；本地核心无响应，请重新启动 Kotier。".into());
+                return Err("网络后台启动尚未完成，请稍后重试关闭".into());
             }
         }
     };
     #[cfg(not(windows))]
-    let stopped_all = { run_engine(engine, move |engine| engine.stop(&stopped)).await?; false };
-    if !stopped_all { remember_connection(&instance, false)?; }
+    let stopped_all = { run_engine(engine, move |engine| engine.stop(&instance)).await?; false };
+    Ok(stopped_all)
+}
+
+#[tauri::command]
+async fn stop_profile(state: tauri::State<'_, AppState>, instance: String) -> Result<bool, String> {
+    let stopped_all = stop_engine(Arc::clone(&state.engine), instance.clone()).await?;
+    if stopped_all {
+        forget_connections()?;
+        *state.one_click.lock().map_err(|_| "联机状态不可用")? = None;
+    } else { remember_connection(&instance, false)?; }
+    *state.resume_error.lock().map_err(|_| "网络恢复状态不可用")? = None;
     Ok(stopped_all)
 }
 
@@ -452,8 +439,6 @@ async fn start_one_click(state: tauri::State<'_, AppState>, mode: String, code: 
     let toml = config::to_toml(&profile);
     run_engine(engine, move |engine| {
         if !engine.active_instances()?.is_empty() { return Err("请先停止其他网络实例，再使用联机房间".into()); }
-        #[cfg(windows)]
-        if !is_elevated() { engine.ensure_elevated()?; }
         engine.start(&toml)
     }).await?;
     let result = json!({"mode": mode, "code": room_code, "network": network});
@@ -463,31 +448,7 @@ async fn start_one_click(state: tauri::State<'_, AppState>, mode: String, code: 
 
 #[tauri::command]
 async fn stop_one_click(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    let engine = Arc::clone(&state.engine);
-    #[cfg(windows)]
-    {
-        let emergency = engine.remote_abort_handle()?;
-        let expected = emergency.clone();
-        let stop = run_engine(Arc::clone(&engine), move |engine| engine.stop_with_expected_remote("QtET-OneClick", expected));
-        match tokio::time::timeout(std::time::Duration::from_secs(15), stop).await {
-            Ok(result) => {
-                if emergency.as_ref().is_some_and(|handle| handle.has_exited()) { forget_connections()?; }
-                result?;
-            }
-            Err(_) => {
-                if let Some(handle) = emergency {
-                    tauri::async_runtime::spawn_blocking(move || handle.abort())
-                        .await.map_err(|error| format!("管理员后台恢复任务失败：{error}"))??;
-                    forget_connections()?;
-                    *state.one_click.lock().map_err(|_| "联机状态不可用")? = None;
-                    return Err("EasyTier 停止超时，已结束卡住的后台。请重新运行网络。".into());
-                }
-                return Err("EasyTier 停止超时；本地核心无响应，请重新启动 Kotier。".into());
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    run_engine(engine, |engine| engine.stop("QtET-OneClick")).await?;
+    if stop_engine(Arc::clone(&state.engine), "QtET-OneClick".to_owned()).await? { forget_connections()?; }
     *state.one_click.lock().map_err(|_| "联机状态不可用")? = None;
     Ok(())
 }
@@ -669,20 +630,6 @@ fn restore_saved_networks(app: tauri::AppHandle, instances: Vec<String>) {
     let result = (|| -> Result<(), String> {
         let profiles = config::load("networks.json")?;
         let state = app.state::<AppState>();
-        if instances.iter().any(|instance| profiles.iter().any(|profile| config::field(profile, "instance_name") == instance && !config::flag(profile, "no_tun", false))) && !is_elevated() {
-            if state.engine.ensure_elevated()? {
-                for name in state.engine.local_instances()? {
-                    if let Some(profile) = profiles.iter().find(|profile| config::field(profile, "instance_name") == name) {
-                        state.engine.stop_local_instance(&name)?;
-                        let toml = config::to_toml(profile);
-                        if let Err(error) = state.engine.start(&toml) {
-                            let _ = state.engine.start_local_instance(&toml);
-                            return Err(format!("恢复已运行网络失败：{error}"));
-                        }
-                    }
-                }
-            }
-        }
         let mut failures = Vec::new();
         for instance in instances {
             if let Some(profile) = profiles.iter().find(|entry| config::field(entry, "instance_name") == instance) {

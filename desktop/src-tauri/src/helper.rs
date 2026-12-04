@@ -7,11 +7,25 @@ pub struct RemoteEngine {
     writer: TcpStream,
     abort_handle: Arc<AbortHandle>,
     poisoned: bool,
+    elevated: bool,
 }
 
 pub struct AbortHandle {
     watchdog: TcpStream,
     process: OwnedHandle,
+}
+
+struct PendingProcess(Option<OwnedHandle>);
+
+impl PendingProcess {
+    fn handle(&self) -> &OwnedHandle { self.0.as_ref().unwrap() }
+    fn take(&mut self) -> OwnedHandle { self.0.take().unwrap() }
+}
+
+impl Drop for PendingProcess {
+    fn drop(&mut self) {
+        if let Some(process) = &self.0 { let _ = terminate_process(process); }
+    }
 }
 
 fn terminate_process(process: &OwnedHandle) -> Result<(), String> {
@@ -45,6 +59,13 @@ impl AbortHandle {
         use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
         unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) == WAIT_OBJECT_0 }
     }
+
+    #[cfg(test)]
+    pub(crate) fn suspend_for_test(&self) {
+        #[link(name = "ntdll")]
+        extern "system" { fn NtSuspendProcess(process: windows_sys::Win32::Foundation::HANDLE) -> i32; }
+        assert_eq!(unsafe { NtSuspendProcess(self.process.as_raw_handle()) }, 0);
+    }
 }
 
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
@@ -62,6 +83,8 @@ impl RemoteEngine {
     pub fn has_exited(&self) -> bool { self.abort_handle.has_exited() }
 
     pub fn is_poisoned(&self) -> bool { self.poisoned }
+
+    pub fn is_elevated(&self) -> bool { self.elevated }
 
     pub fn abort(&self) -> Result<(), String> {
         self.abort_handle.abort()
@@ -86,16 +109,22 @@ impl RemoteEngine {
     }
 }
 
-pub fn launch() -> Result<RemoteEngine, String> {
+pub fn launch(require_admin: bool) -> Result<RemoteEngine, String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::{Shell::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS}, WindowsAndMessaging::SW_HIDE};
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|error| error.to_string())?;
     listener.set_nonblocking(true).map_err(|error| error.to_string())?;
     let port = listener.local_addr().map_err(|error| error.to_string())?.port();
     let token = uuid::Uuid::new_v4().to_string();
+    #[cfg(not(test))]
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    #[cfg(test)]
+    let executable = PathBuf::from(std::env::var_os("KOTIER_TEST_HELPER_EXE")
+        .ok_or("KOTIER_TEST_HELPER_EXE must point to the built desktop executable")?);
     let path: Vec<u16> = executable.as_os_str().encode_wide().chain(Some(0)).collect();
-    let action: Vec<u16> = "runas".encode_utf16().chain(Some(0)).collect();
+    let elevated = crate::is_elevated();
+    let action: Vec<u16> = (if require_admin && !elevated { "runas" } else { "open" })
+        .encode_utf16().chain(Some(0)).collect();
     let args: Vec<u16> = format!("--engine-helper={port}:{token}").encode_utf16().chain(Some(0)).collect();
     let mut launch_info = SHELLEXECUTEINFOW::default();
     launch_info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -105,17 +134,17 @@ pub fn launch() -> Result<RemoteEngine, String> {
     launch_info.lpParameters = args.as_ptr();
     launch_info.nShow = SW_HIDE;
     if unsafe { ShellExecuteExW(&mut launch_info) } == 0 {
-        return Err(format!("Windows 管理员授权未完成：{}", std::io::Error::last_os_error()));
+        return Err(format!("Windows 网络后台启动或授权未完成：{}", std::io::Error::last_os_error()));
     }
     if launch_info.hProcess.is_null() { return Err("无法记录管理员后台进程".into()); }
     // Retaining the exact process handle prevents PID reuse from targeting another process.
-    let process = unsafe { OwnedHandle::from_raw_handle(launch_info.hProcess) };
+    let mut process = PendingProcess(Some(unsafe { OwnedHandle::from_raw_handle(launch_info.hProcess) }));
     let deadline = Instant::now() + Duration::from_secs(90);
     let mut command_stream = None;
     let mut watchdog_stream = None;
     let mut command_at = None;
     loop {
-        if unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(process.as_raw_handle(), 0) }
+        if unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(process.handle().as_raw_handle(), 0) }
             == windows_sys::Win32::Foundation::WAIT_OBJECT_0 {
             return Err("管理员后台提前退出".into());
         }
@@ -144,15 +173,13 @@ pub fn launch() -> Result<RemoteEngine, String> {
             let watchdog = watchdog_stream.take().unwrap();
             watchdog.set_write_timeout(Some(Duration::from_secs(2))).map_err(|error| error.to_string())?;
             let reader = BufReader::new(stream.try_clone().map_err(|error| error.to_string())?);
-            let abort_handle = Arc::new(AbortHandle { watchdog, process });
-            return Ok(RemoteEngine { reader, writer: stream, abort_handle, poisoned: false });
+            let abort_handle = Arc::new(AbortHandle { watchdog, process: process.take() });
+            return Ok(RemoteEngine { reader, writer: stream, abort_handle, poisoned: false, elevated: elevated || require_admin });
         }
         if command_at.is_some_and(|started| started.elapsed() > Duration::from_secs(12)) {
-            let _ = terminate_process(&process);
             return Err("管理员后台监控通道启动超时".into());
         }
         if Instant::now() >= deadline {
-            let _ = terminate_process(&process);
             return Err("管理员后台启动超时".into());
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -160,7 +187,6 @@ pub fn launch() -> Result<RemoteEngine, String> {
 }
 
 pub fn run(argument: &str) -> Result<(), String> {
-    if !crate::is_elevated() { return Err("管理员后台没有所需权限".into()); }
     let (port, token) = argument.split_once(':').ok_or("管理员后台参数无效")?;
     if uuid::Uuid::parse_str(token).is_err() { return Err("管理员后台令牌无效".into()); }
     let port: u16 = port.parse().map_err(|_| "管理员后台端口无效")?;
@@ -188,7 +214,7 @@ pub fn run(argument: &str) -> Result<(), String> {
     let resource_path = install_dir.join("resources").join("easytier_ffi.dll");
     let path = if resource_path.exists() { resource_path } else { install_dir.join("easytier_ffi.dll") };
     let path: PathBuf = if path.exists() { path } else { PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime/easytier_ffi.dll") };
-    let engine = Engine::new(path);
+    let engine = Engine::local(path);
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).map_err(|error| error.to_string())? == 0 { break; }

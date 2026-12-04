@@ -18,6 +18,8 @@ Tauri 窗口使用同一个 Vite 页面并能热更新。启动需要 TUN 的网
 
 ## 构建安装版
 
+Windows 上 EasyTier 核心始终运行在独立后台，普通启动、管理员启动和自动回连共用此路径；无 TUN 网络可使用普通权限后台。状态读取或停止无响应时，前台通过独立监控通道结束该后台，确认进程退出后再清空连接状态。异常恢复会停止同一后台内的全部网络，可在窗口内重新运行。
+
 Windows WebView2 使用 Kotier 自己的用户目录，并为普通进程与管理员进程分别保存浏览器数据，避免继承其他程序的 WebView2 目录设置导致提权后窗口初始化失败。网络配置仍保存在原目录。
 
 Node 依赖按根目录的 pnpm-workspace.yaml 管理，并使用 F:\1python\xiangmu\.pnpm-store。需要补齐本地依赖时，从工作区根目录运行 pnpm install。Rust 需要 Windows MSVC 工具链和 Tauri 构建环境。将 Windows 版 easytier_ffi.dll、wintun.dll、Packet.dll、WinDivert64.sys 放到被 Git 忽略的 `desktop/runtime/`，再运行：
