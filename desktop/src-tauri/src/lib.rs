@@ -408,7 +408,7 @@ async fn stop_engine(engine: Arc<Engine>, instance: String) -> Result<bool, Stri
         let emergency = engine.remote_abort_handle()?;
         let expected = emergency.clone();
         let stop = run_engine(Arc::clone(&engine), move |engine| engine.stop_with_expected_remote(&instance, expected));
-        match tokio::time::timeout(std::time::Duration::from_secs(15), stop).await {
+        match tokio::time::timeout(std::time::Duration::from_secs(4), stop).await {
             Ok(result) => {
                 let stopped_all = emergency.as_ref().is_some_and(|handle| handle.has_exited());
                 result?;
@@ -416,10 +416,8 @@ async fn stop_engine(engine: Arc<Engine>, instance: String) -> Result<bool, Stri
             }
             Err(_) => {
                 if let Some(handle) = emergency {
-                    run_engine(engine, move |engine| {
-                        handle.abort()?;
-                        engine.clear_stopped_remote(&handle)
-                    }).await?;
+                    handle.abort()?;
+                    run_engine(engine, move |engine| engine.clear_stopped_remote(&handle)).await?;
                     return Ok(true);
                 }
                 return Err("网络后台启动尚未完成，请稍后重试关闭".into());
