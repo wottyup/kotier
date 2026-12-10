@@ -268,9 +268,9 @@ Function PageReinstall
     Abort
   ${EndIf}
 
-  ; A regular forward upgrade keeps the existing installation automatically.
-  ; Leave same-version reinstall, downgrade, and WiX migration choices visible.
-  ${If} $R0 = 1
+  ; Same-version repairs and forward upgrades both replace files in place.
+  ; Uninstall remains available from Windows Apps; do not route a repair through it.
+  ${If} $R0 >= 0
   ${AndIf} $WixMode = 0
   ${AndIf} $UpdateMode <> 1
     Abort
@@ -538,6 +538,8 @@ Function .onInit
   !if "${INSTALLMODE}" == "both"
     !insertmacro MULTIUSER_INIT
   !endif
+
+  Call RepairLegacyInstallLocation
 FunctionEnd
 
 
@@ -983,6 +985,20 @@ Function RestorePreviousInstallLocation
   ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
   StrCmp $4 "" +2 0
     StrCpy $INSTDIR $4
+FunctionEnd
+
+Function RepairLegacyInstallLocation
+  ; An older local launch put /LOG after NSIS's final /D argument. NSIS
+  ; consumed it as part of the directory and persisted that malformed path.
+  ; Migrate only this exact per-user prefix; preserve other custom locations.
+  StrCpy $R7 "$LOCALAPPDATA\${PRODUCTNAME}"
+  StrLen $R8 $R7
+  StrCpy $R9 $INSTDIR $R8
+  StrCmp $R9 $R7 0 repair_location_done
+  StrCpy $R9 $INSTDIR 5 $R8
+  StrCmp $R9 " LOG=" 0 repair_location_done
+  StrCpy $INSTDIR $R7
+  repair_location_done:
 FunctionEnd
 
 Function Skip

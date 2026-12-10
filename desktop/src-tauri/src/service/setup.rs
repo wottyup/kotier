@@ -60,8 +60,17 @@ fn protect(path: &std::path::Path, owner: &str, execute: bool) -> Result<(), Str
 }
 
 fn stop(service: &windows_service::service::Service) -> Result<(), String> {
-    if service.query_status().map_err(|error| error.to_string())?.current_state == ServiceState::Stopped { return Ok(()); }
-    service.stop().map_err(|error| error.to_string())?;
+    let state = service.query_status().map_err(|error| error.to_string())?.current_state;
+    if state == ServiceState::Stopped { return Ok(()); }
+    // Another stop/uninstall request may already be draining the service.
+    // SCM rejects duplicate STOP controls while StopPending; wait for the
+    // existing stop instead of reporting an administrator-permission failure.
+    if state != ServiceState::StopPending {
+        if let Err(error) = service.stop() {
+            let current = service.query_status().map_err(|_| error.to_string())?.current_state;
+            if !matches!(current, ServiceState::Stopped | ServiceState::StopPending) { return Err(error.to_string()); }
+        }
+    }
     let deadline = Instant::now() + Duration::from_secs(25);
     while service.query_status().map_err(|error| error.to_string())?.current_state != ServiceState::Stopped {
         if Instant::now() >= deadline { return Err("网络服务停止超时，请稍后重试".into()); }

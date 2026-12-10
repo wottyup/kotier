@@ -28,6 +28,8 @@ Node 依赖按根目录的 pnpm-workspace.yaml 管理，并使用 F:\1python\xia
 
 安装程序生成在 `desktop/src-tauri/target/release/bundle/nsis/`。归档时使用带时间戳的新文件名，保留之前的安装包。安装版依赖系统 WebView2。当前开发版未做真实跨设备组网验收，正式分发前还需检查驱动、管理员授权及端到端连通性。
 
+同版本修复和向前升级默认直接覆盖安装并保留配置。命令行指定目录时，NSIS 的 `/D=目录` 必须放在最后；其后添加其他参数会被当成目录的一部分。安装包会迁移曾被误写为 `Kotier LOG=...` 的默认用户目录。
+
 ### 重建修复后的 EasyTier 核心
 
 使用独立的 EasyTier `v2.6.3` 源码目录，提交为 `12a7b5a5c51ae6f2a1230fde48ae19465df59ee8`。`tools/easytier-2.6.3-stability.patch` 修复 UDP 接收等待时持有同步连接表锁的问题，并提供实际网络运行时的心跳；不能仅用未经修复的同版本 DLL 替换。
