@@ -1,0 +1,181 @@
+diff --git a/easytier-contrib/easytier-ffi/src/lib.rs b/easytier-contrib/easytier-ffi/src/lib.rs
+index e9b65be..3e259c9 100644
+--- a/easytier-contrib/easytier-ffi/src/lib.rs
++++ b/easytier-contrib/easytier-ffi/src/lib.rs
+@@ -20,6 +20,18 @@ pub struct KeyValuePair {
+     pub value: *const std::ffi::c_char,
+ }
+ 
++/// Returns the age of a task scheduled on the actual network runtime.
++/// Cached status objects may remain readable when all network workers are stuck.
++/// # Safety
++/// `inst_name` must point to a valid null-terminated UTF-8 string.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn network_heartbeat_age_ms(inst_name: *const std::ffi::c_char) -> u64 {
++    if inst_name.is_null() { return u64::MAX; }
++    let name = unsafe { std::ffi::CStr::from_ptr(inst_name) }.to_string_lossy();
++    let Some(id) = INSTANCE_NAME_ID_MAP.get(name.as_ref()).map(|entry| *entry.value()) else { return u64::MAX; };
++    INSTANCE_MANAGER.heartbeat_age_ms(&id).unwrap_or(u64::MAX)
++}
++
+ fn set_error_msg(msg: &str) {
+     let bytes = msg.as_bytes();
+     let mut msg_buf = ERROR_MSG.lock().unwrap();
+diff --git a/easytier/src/instance_manager.rs b/easytier/src/instance_manager.rs
+index 2ea4007..766b73e 100644
+--- a/easytier/src/instance_manager.rs
++++ b/easytier/src/instance_manager.rs
+@@ -198,6 +198,10 @@ impl NetworkInstanceManager {
+             .map(|instance| instance.value().get_inst_name())
+     }
+ 
++    pub fn heartbeat_age_ms(&self, instance_id: &uuid::Uuid) -> Option<u64> {
++        self.instance_map.get(instance_id)?.heartbeat_age_ms()
++    }
++
+     pub fn get_network_name(&self, instance_id: &uuid::Uuid) -> Option<String> {
+         self.instance_map
+             .get(instance_id)
+diff --git a/easytier/src/launcher.rs b/easytier/src/launcher.rs
+index eff846e..216c892 100644
+--- a/easytier/src/launcher.rs
++++ b/easytier/src/launcher.rs
+@@ -41,6 +41,8 @@ pub struct Event {
+ }
+ 
+ struct EasyTierData {
++    heartbeat_started: std::time::Instant,
++    heartbeat_ms: std::sync::atomic::AtomicU64,
+     events: RwLock<VecDeque<Event>>,
+     tun_fd: (mpsc::Sender<TunFd>, Mutex<Option<mpsc::Receiver<TunFd>>>),
+     event_subscriber: RwLock<broadcast::Sender<GlobalCtxEvent>>,
+@@ -52,6 +54,8 @@ impl Default for EasyTierData {
+         let (tx, _) = broadcast::channel(16);
+         let (sender, receiver) = mpsc::channel(16);
+         Self {
++            heartbeat_started: std::time::Instant::now(),
++            heartbeat_ms: std::sync::atomic::AtomicU64::new(0),
+             event_subscriber: RwLock::new(tx),
+             events: RwLock::new(VecDeque::new()),
+             tun_fd: (sender, Mutex::new(Some(receiver))),
+@@ -217,8 +221,13 @@ impl EasyTierLauncher {
+             let stop_notifier = Arc::new(tokio::sync::Notify::new());
+ 
+             let stop_notifier_clone = stop_notifier.clone();
++            let heartbeat_data = data.clone();
+             rt.spawn(async move {
+                 while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
++                    heartbeat_data.heartbeat_ms.store(
++                        heartbeat_data.heartbeat_started.elapsed().as_millis() as u64,
++                        std::sync::atomic::Ordering::Relaxed,
++                    );
+                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                 }
+                 stop_notifier_clone.notify_one();
+@@ -249,6 +258,11 @@ impl EasyTierLauncher {
+             .load(std::sync::atomic::Ordering::Relaxed)
+     }
+ 
++    pub fn heartbeat_age_ms(&self) -> u64 {
++        (self.data.heartbeat_started.elapsed().as_millis() as u64)
++            .saturating_sub(self.data.heartbeat_ms.load(std::sync::atomic::Ordering::Relaxed))
++    }
++
+     pub fn get_events(&self) -> Vec<Event> {
+         let events = self.data.events.read().unwrap();
+         events.iter().cloned().collect()
+@@ -304,6 +318,10 @@ impl NetworkInstance {
+         self.launcher.is_some() && self.launcher.as_ref().unwrap().running()
+     }
+ 
++    pub fn heartbeat_age_ms(&self) -> Option<u64> {
++        self.launcher.as_ref().map(EasyTierLauncher::heartbeat_age_ms)
++    }
++
+     pub async fn get_running_info(&self) -> anyhow::Result<NetworkInstanceRunningInfo> {
+         let launcher = self.launcher.as_ref().ok_or_else(|| {
+             anyhow::anyhow!("instance is not running, please start the instance first")
+diff --git a/easytier/src/tunnel/udp.rs b/easytier/src/tunnel/udp.rs
+index 714dd10..f5d3b08 100644
+--- a/easytier/src/tunnel/udp.rs
++++ b/easytier/src/tunnel/udp.rs
+@@ -394,7 +394,7 @@ impl UdpConnection {
+ struct UdpTunnelListenerData {
+     local_url: url::Url,
+     socket: Option<Arc<UdpSocket>>,
+-    sock_map: Arc<DashMap<SocketAddr, UdpConnection>>,
++    sock_map: Arc<DashMap<SocketAddr, Arc<tokio::sync::Mutex<UdpConnection>>>>,
+     conn_send: Sender<Box<dyn Tunnel>>,
+     close_event_sender: UdpCloseEventSender,
+ }
+@@ -452,7 +452,7 @@ impl UdpTunnelListenerData {
+             RingStream::new(ring_for_send_udp.clone()),
+             self.close_event_sender.clone(),
+         );
+-        self.sock_map.insert(remote_addr, internal_conn);
++        self.sock_map.insert(remote_addr, Arc::new(tokio::sync::Mutex::new(internal_conn)));
+ 
+         let conn = Box::new(TunnelWrapper::new(
+             Box::new(RingStream::new(ring_for_recv_udp)),
+@@ -532,10 +532,15 @@ impl UdpTunnelListenerData {
+             }
+             tracing::debug!(?dst_addr, "udp forward packet send hole punch packet");
+         } else if header.msg_type != UdpPacketType::HolePunch as u8 {
+-            let Some(mut conn) = self.sock_map.get_mut(&addr) else {
++            // Never retain a synchronous DashMap shard lock across an await. A full
++            // receive ring can suspend this task while connection cleanup blocks
++            // the runtime workers trying to acquire the same shard.
++            let conn = self.sock_map.get(&addr).map(|entry| Arc::clone(entry.value()));
++            let Some(conn) = conn else {
+                 tracing::trace!(?header, "udp forward packet error, connection not found");
+                 return;
+             };
++            let mut conn = conn.lock().await;
+             if let Err(e) = conn.handle_packet_from_remote(zc_packet).await {
+                 tracing::trace!(?e, "udp forward packet error");
+             }
+@@ -654,7 +659,7 @@ impl TunnelListener for UdpTunnelListener {
+ 
+     fn get_conn_counter(&self) -> Arc<Box<dyn TunnelConnCounter>> {
+         struct UdpTunnelConnCounter {
+-            sock_map: Weak<DashMap<SocketAddr, UdpConnection>>,
++            sock_map: Weak<DashMap<SocketAddr, Arc<tokio::sync::Mutex<UdpConnection>>>>,
+         }
+ 
+         impl TunnelConnCounter for UdpTunnelConnCounter {
+@@ -955,6 +960,35 @@ mod tests {
+         },
+     };
+ 
++    #[tokio::test]
++    async fn receive_backpressure_releases_connection_map_lock() {
++        use std::{future::Future, task::{Context, Poll}};
++
++        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
++        let addr: SocketAddr = "127.0.0.1:12345".parse().unwrap();
++        let (accepted, _) = tokio::sync::mpsc::channel(1);
++        let (closed, _closed_rx) = tokio::sync::mpsc::unbounded_channel();
++        let data = UdpTunnelListenerData::new("udp://127.0.0.1:0".parse().unwrap(), accepted, closed.clone());
++        let receive_ring = Arc::new(RingTunnel::new(8));
++        let send_ring = Arc::new(RingTunnel::new(8));
++        let mut conn = UdpConnection::new(socket, 42, addr, RingSink::new(receive_ring.clone()), RingStream::new(send_ring.clone()), closed);
++        let mut queued = 0;
++        while conn.ring_sender.force_send(ZCPacket::new_with_payload(&[1])).is_ok() { queued += 1; }
++        assert!(queued > 0);
++        data.sock_map.insert(addr, Arc::new(tokio::sync::Mutex::new(conn)));
++
++        let mut packet = ZCPacket::new_with_payload(&[2]).convert_type(ZCPacketType::UDP);
++        let header = packet.mut_udp_tunnel_header().unwrap();
++        header.conn_id.set(42);
++        header.msg_type = UdpPacketType::Data as u8;
++        let mut forward = Box::pin(data.do_forward_one_packet_to_conn(packet, addr));
++        let mut context = Context::from_waker(futures::task::noop_waker_ref());
++        assert!(matches!(forward.as_mut().poll(&mut context), Poll::Pending));
++        let locked = matches!(data.sock_map.try_get_mut(&addr), dashmap::try_result::TryResult::Locked);
++        drop(forward);
++        assert!(!locked, "a pending receive held a synchronous map lock; cleanup can starve every runtime worker");
++    }
++
+     #[tokio::test]
+     async fn udp_pingpong() {
+         let listener = UdpTunnelListener::new("udp://0.0.0.0:5556".parse().unwrap());

@@ -158,5 +158,12 @@ pub fn entry() -> Option<Result<(), String>> {
     if std::env::args().any(|argument| argument == "--service-uninstall") {
         return Some(enabled().and_then(|enabled| if enabled { setup::elevated("disable", &ServiceConfig::default()) } else { Ok(()) }));
     }
+    if std::env::args().any(|argument| argument == "--service-update") {
+        // An enabled service owns a separate executable/core. Updating only the
+        // GUI would leave its network fixes unapplied until a manual reinstall.
+        return Some(enabled().and_then(|enabled| if enabled {
+            setup::elevated("enable", &load_config()?)
+        } else { Ok(()) }));
+    }
     None
 }

@@ -1,6 +1,7 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
+#[cfg(not(test))]
 use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -155,7 +156,8 @@ fn restore_with_runtime(host: &Host, runtime: serde_json::Map<String, Value>, pe
         if helper_alive && active.contains(name) {
             let core_healthy = runtime.get(name).is_some_and(|info| info.get("running").and_then(Value::as_bool) == Some(true) && info.get("error_msg").and_then(Value::as_str).is_none_or(str::is_empty));
             let data_plane_healthy = peer_health.and_then(|health| health.get(name)).copied();
-            let healthy = core_healthy && data_plane_healthy.unwrap_or(true);
+            let heartbeat_stalled = runtime.get(name).and_then(|info| info.get("core_heartbeat_age_ms")).and_then(Value::as_u64).is_some_and(|age| age > 15_000);
+            let healthy = core_healthy && !heartbeat_stalled && data_plane_healthy.unwrap_or(true);
             if healthy {
                 if unhealthy.remove(name).is_some() { recovery_log(&format!("network instance {name}: connectivity restored")); }
                 recovery_attempts.remove(name);
@@ -163,13 +165,15 @@ fn restore_with_runtime(host: &Host, runtime: serde_json::Map<String, Value>, pe
             }
             // Require a sustained failure; do not restart for a single lost ping.
             let since = unhealthy.entry(name.clone()).or_insert_with(Instant::now);
-            let failure_grace = Duration::from_secs(60);
+            // A stalled runtime heartbeat is independent of peer availability or
+            // ICMP filtering. It already proves that the core stopped scheduling.
+            let failure_grace = Duration::from_secs(if heartbeat_stalled { 15 } else { 60 });
             if since.elapsed() < failure_grace { continue; }
             if peer_health.is_some() && recovery_attempts.get(name).is_some_and(|attempt| attempt.elapsed() < Duration::from_secs(90)) { continue; }
             if peer_health.is_some() { recovery_attempts.insert(name.clone(), Instant::now()); }
             drop(recovery_attempts);
             drop(unhealthy);
-            recovery_log(&format!("network instance {name}: sustained core or data-plane failure; restarting EasyTier"));
+            recovery_log(&format!("network instance {name}: {}; restarting EasyTier", if heartbeat_stalled { "network runtime heartbeat stopped" } else { "sustained core or data-plane failure" }));
             let result = restart_service_core(host, &config, expected_revision);
             match &result {
                 Ok(()) => recovery_log(&format!("network instance {name}: restart completed; waiting for peers to reconnect")),
@@ -267,11 +271,72 @@ fn probe_data_plane(info: &Value, previous_rx: Option<&HashMap<u64, u128>>) -> (
             .status().is_ok_and(|status| status.success()) { return (Some(true), current_rx); }
     }
     if current_rx.is_empty() { return (Some(false), current_rx); }
-    // Active peer tunnels with no ICMP reply can mean the remote device filters ping.
-    // Only diagnose a data-plane outage when tunnel counters are also completely idle.
+    // EasyTier exchanges tunnel keepalives even when the remote OS filters ICMP.
+    // Receive counters may be idle for an interval (the keepalive backs off to
+    // 32 seconds); restore_with_runtime requires 60 seconds of consecutive failure.
+    // Do not classify frozen tunnels as unknown/healthy indefinitely.
     let Some(previous_rx) = previous_rx else { return (None, current_rx); };
-    let healthy = current_rx.iter().any(|(peer, received)| *received > previous_rx.get(peer).copied().unwrap_or_default());
-    if healthy { (Some(true), current_rx) } else { (None, current_rx) }
+    let healthy = received_since(previous_rx, &current_rx);
+    (Some(healthy), current_rx)
+}
+
+fn received_since(previous: &HashMap<u64, u128>, current: &HashMap<u64, u128>) -> bool {
+    current.iter().any(|(peer, received)| *received > previous.get(peer).copied().unwrap_or_default())
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    #[test]
+    fn frozen_receive_counters_do_not_report_healthy() {
+        let previous = HashMap::from([(1, 35_168_736)]);
+        assert!(!received_since(&previous, &previous));
+        assert!(received_since(&previous, &HashMap::from([(1, 35_168_737)])));
+        // Connection counters can reset on reconnect; a smaller total is not
+        // evidence of a response to the active probe.
+        assert!(!received_since(&previous, &HashMap::from([(1, 74)])));
+    }
+
+    #[test]
+    #[ignore = "Starts an isolated helper without changing the installed service; needs KOTIER_TEST_HELPER_EXE"]
+    fn stalled_core_recovers_and_manual_stop_cancels_recovery() {
+        let name = "kotier-service-health-test";
+        let profile = json!({ "instance_name": name, "network_name": name, "network_secret": "local-test-only",
+            "dhcp": false, "no_tun": true, "listen_addresses": [], "servers": [], "enable_kcp_proxy": false,
+            "enable_quic_proxy": false, "enable_ipv6": false, "disable_upnp": true,
+            "disable_tcp_hole_punching": true, "disable_udp_hole_punching": true });
+        let engine = Arc::new(crate::Engine::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime/easytier_ffi.dll")));
+        struct Cleanup(Arc<crate::Engine>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { if let Ok(Some(handle)) = self.0.remote_abort_handle() { let _ = handle.abort(); } }
+        }
+        let _cleanup = Cleanup(Arc::clone(&engine));
+        let host = Host { engine, config: Mutex::new(ServiceConfig { owner: String::new(), profiles: vec![profile.clone()], desired: vec![name.into()] }),
+            changes: Mutex::new(()), recovery: Mutex::new(()), network_revision: AtomicU64::new(1), network_stopped: AtomicBool::new(false),
+            error: Mutex::new(None), room: Mutex::new(None), last_peer_rx: Mutex::new(HashMap::new()),
+            unhealthy_since: Mutex::new(HashMap::new()), last_recovery_attempt: Mutex::new(HashMap::new()) };
+        host.engine.start(&crate::config::to_toml(&profile)).unwrap();
+        let original = host.engine.remote_abort_handle().unwrap().unwrap();
+        original.suspend_for_test();
+        host.unhealthy_since.lock().unwrap().insert(name.into(), Instant::now() - Duration::from_secs(16));
+        // Reproduce a frozen network with cached status still claiming to run.
+        let frozen = serde_json::Map::from_iter([(name.into(), json!({ "running": true, "error_msg": null, "core_heartbeat_age_ms": 31_000 }))]);
+        restore_with_runtime(&host, frozen.clone(), Some(&HashMap::new()), Some(1)).unwrap();
+        assert!(original.has_exited());
+        let replacement = host.engine.remote_abort_handle().unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&original, &replacement));
+        assert!(!replacement.has_exited());
+        assert_eq!(host.engine.active_instances().unwrap(), vec![name]);
+
+        host.network_stopped.store(true, Ordering::SeqCst);
+        host.network_revision.fetch_add(1, Ordering::SeqCst);
+        assert!(tauri::async_runtime::block_on(crate::stop_engine(Arc::clone(&host.engine), name.into())).is_ok());
+        host.config.lock().unwrap().desired.clear();
+        restore_with_runtime(&host, frozen, Some(&HashMap::new()), Some(1)).unwrap();
+        restore(&host).unwrap();
+        assert!(host.engine.active_instances().unwrap().is_empty(), "manual stop must not be undone by recovery");
+    }
 }
 
 fn peer_rx_total(info: &Value, peer_ids: &HashSet<u64>) -> HashMap<u64, u128> {
@@ -289,6 +354,10 @@ fn peer_rx_total(info: &Value, peer_ids: &HashSet<u64>) -> HashMap<u64, u128> {
     totals
 }
 
+#[cfg(test)]
+fn recovery_log(message: &str) { eprintln!("{message}"); }
+
+#[cfg(not(test))]
 fn recovery_log(message: &str) {
     let Ok(directory) = directory() else { return; };
     let _ = fs::create_dir_all(&directory);

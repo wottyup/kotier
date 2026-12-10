@@ -1,6 +1,6 @@
 # Kotier Windows 桌面端
 
-这是 Windows 桌面版 0.7.0-dev.10（EasyTier 2.6.3 旧核心对照版）。界面用 Vue 3、TypeScript 和 Vite 编写，Tauri 2 负责 Windows 窗口和本机 EasyTier FFI 调用。
+这是 Windows 桌面版 0.7.0-dev.10（基于 EasyTier 2.6.3 的稳定性修复版）。界面用 Vue 3、TypeScript 和 Vite 编写，Tauri 2 负责 Windows 窗口和本机 EasyTier FFI 调用。
 
 ## 开发模式
 
@@ -28,6 +28,16 @@ Node 依赖按根目录的 pnpm-workspace.yaml 管理，并使用 F:\1python\xia
 
 安装程序生成在 `desktop/src-tauri/target/release/bundle/nsis/`。归档时使用带时间戳的新文件名，保留之前的安装包。安装版依赖系统 WebView2。当前开发版未做真实跨设备组网验收，正式分发前还需检查驱动、管理员授权及端到端连通性。
 
+### 重建修复后的 EasyTier 核心
+
+使用独立的 EasyTier `v2.6.3` 源码目录，提交为 `12a7b5a5c51ae6f2a1230fde48ae19465df59ee8`。`tools/easytier-2.6.3-stability.patch` 修复 UDP 接收等待时持有同步连接表锁的问题，并提供实际网络运行时的心跳；不能仅用未经修复的同版本 DLL 替换。
+
+```powershell
+.\desktop\tools\build-stable-core.ps1 -Source <独立源码目录> -Protoc <protoc.exe> -Libclang <libclang目录> -VcLtl <VC-LTL目录> -YyThunks <YY-Thunks目录>
+```
+
+脚本使用锁定依赖构建 Windows x64 FFI，将原 DLL 按时间戳备份后更新 `desktop/runtime/easytier_ffi.dll`。完成后再构建桌面安装包。核心源码、工具链和生成的 DLL 都不提交到应用仓库，修复补丁与构建脚本保留在源码中。
+
 ## 功能和数据
 
 网络页可导入、编辑、启动和停止配置，查看虚拟 IP、实时流量和内网设备。联机页可创建或加入房间。服务器页可加载社区节点、收藏并加入指定网络。关闭窗口会隐藏到系统托盘，托盘菜单可恢复窗口或退出。设置页可管理开机启动 GUI、自动回连和服务模式。普通启动模式会在 Windows 用户登录后恢复上次主动连接且仍存在的网络配置；使用 TUN 虚拟网卡时可能请求管理员授权。
@@ -41,9 +51,9 @@ Node 依赖按根目录的 pnpm-workspace.yaml 管理，并使用 F:\1python\xia
 
 服务名为 KotierNetwork，启动类型为“自动”，异常退出后由 Windows 尝试重新启动。服务程序保存在 %ProgramFiles%\KotierNetworkService\，开机恢复配置保存在 %ProgramData%\Kotier\NetworkService\service.json；该目录限制写入权限。服务通过仅允许本机所属用户和管理员访问的命名管道接受控制，不占用新的 TCP 监听端口。安装或移除服务需要管理员权限。
 
-服务每 15 秒检查网络实例状态，并探测最多三个内网节点；网络核心或内网连通性连续异常 60 秒后，服务会重启 EasyTier。恢复尝试至少间隔 90 秒，避免短暂丢包或单个离线节点导致反复重连。健康检查在独立后台执行，不占用手动断开通道；若巡检卡住关闭请求，手动断开会先结束无响应的网络后台。无 TUN 配置不做内网 ping 检测。手动断开的网络不参与恢复。恢复动作会写入 %ProgramData%\Kotier\NetworkService\network-recovery.log，日志超过 1 MB 后保留一份轮换文件。
+服务每 15 秒检查网络实例状态，并探测最多三个内网节点；网络核心或内网连通性连续异常 60 秒后，服务会重启 EasyTier。修复后的核心另外提供网络线程心跳，心跳超过 15 秒未推进会报告无响应，继续异常 15 秒后触发恢复；不会仅凭仍可读取的旧设备列表判定正常。节点不响应 ping 且隧道收包计数持续不变时，也会进入故障判定。恢复尝试至少间隔 90 秒，避免短暂丢包或单个离线节点导致反复重连。健康检查在独立后台执行，不占用手动断开通道；若巡检卡住关闭请求，手动断开会先结束无响应的网络后台。无 TUN 配置不做内网 ping 检测。手动断开的网络不参与恢复。恢复动作会写入 %ProgramData%\Kotier\NetworkService\network-recovery.log，日志超过 1 MB 后保留一份轮换文件。
 
-服务模式启用后会关闭原有 GUI 登录启动项。联机房间也可通过服务运行，但临时房间不会随开机恢复；需要停止普通网络后再创建或加入房间。更新 GUI 后，需要关闭并重新启用服务模式才会替换独立保存的服务程序和核心。卸载 Kotier 时会移除已注册的服务。网络密钥仍以 JSON 明文保存，应按本机配置文件管理。
+服务模式启用后会关闭原有 GUI 登录启动项。联机房间也可通过服务运行，但临时房间不会随开机恢复；需要停止普通网络后再创建或加入房间。覆盖安装时会保留已保存的网络配置，并更新独立保存的服务程序和核心；启用服务模式的设备会短暂断网再恢复。未启用服务模式的设备不会因此创建服务。卸载 Kotier 时会移除已注册的服务。网络密钥仍以 JSON 明文保存，应按本机配置文件管理。
 
 ## 连接启动研究（2026-12-03）
 

@@ -47,7 +47,11 @@ fn isolated_core_stops_after_status_hang_and_restarts() {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let infos = engine.collect().unwrap();
-        if infos.get(name).is_some_and(|info| info.get("running").and_then(Value::as_bool) == Some(true)) { break; }
+        if let Some(info) = infos.get(name).filter(|info| info.get("running").and_then(Value::as_bool) == Some(true)) {
+            assert!(info.get("core_heartbeat_age_ms").and_then(Value::as_u64).is_some_and(|age| age < 15_000),
+                "the packaged core must expose a live network runtime heartbeat");
+            break;
+        }
         assert!(Instant::now() < deadline, "test instance did not start");
         std::thread::sleep(Duration::from_millis(100));
     }

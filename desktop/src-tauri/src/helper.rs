@@ -29,17 +29,24 @@ impl Drop for PendingProcess {
     }
 }
 
+fn process_has_exited(process: &OwnedHandle) -> bool {
+    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::{GetExitCodeProcess, WaitForSingleObject}};
+    let mut code = 259;
+    unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_OBJECT_0 ||
+        (GetExitCodeProcess(process.as_raw_handle(), &mut code) != 0 && code != 259) }
+}
+
 fn terminate_process(process: &OwnedHandle) -> Result<(), String> {
     use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::{TerminateProcess, WaitForSingleObject}};
     let handle = process.as_raw_handle();
-    if unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0 { return Ok(()); }
+    if process_has_exited(process) { return Ok(()); }
     if unsafe { TerminateProcess(handle, 1) } == 0 {
         // Windows returns access denied if the process finished during the race.
         let error = std::io::Error::last_os_error();
-        if unsafe { WaitForSingleObject(handle, 1000) } == WAIT_OBJECT_0 { return Ok(()); }
+        if unsafe { WaitForSingleObject(handle, 1000) } == WAIT_OBJECT_0 || process_has_exited(process) { return Ok(()); }
         return Err(format!("管理员后台无法结束：{error}"));
     }
-    if unsafe { WaitForSingleObject(handle, 3000) } != WAIT_OBJECT_0 {
+    if unsafe { WaitForSingleObject(handle, 3000) } != WAIT_OBJECT_0 && !process_has_exited(process) {
         return Err("管理员后台退出超时".into());
     }
     Ok(())
@@ -62,16 +69,17 @@ impl AbortHandle {
         // The watchdog uses a separate socket, so a blocked FFI call cannot
         // hide a pending command from it.
         self.signal_abort()?;
-        if unsafe { WaitForSingleObject(self.process.as_raw_handle(), 3000) } == WAIT_OBJECT_0 {
+        // Windows may report the exit code before signaling a process whose
+        // suspended threads are finishing termination. Do not retry termination
+        // on that already-exited process and turn a successful stop into error 5.
+        if self.has_exited() || unsafe { WaitForSingleObject(self.process.as_raw_handle(), 3000) } == WAIT_OBJECT_0 || self.has_exited() {
             return Ok(());
         }
         terminate_process(&self.process)
     }
 
     pub fn has_exited(&self) -> bool {
-        use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::{GetExitCodeProcess, WaitForSingleObject}};
-        let mut code = 259;
-        unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) == WAIT_OBJECT_0 || (GetExitCodeProcess(self.process.as_raw_handle(), &mut code) != 0 && code != 259) }
+        process_has_exited(&self.process)
     }
 
     #[cfg(test)]

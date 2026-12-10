@@ -717,6 +717,13 @@ Section Install
 
   driver_update_done:
 
+  ; Preserve the service configuration and update its independent host/core too.
+  ; The command is a no-op if service mode has never been enabled.
+  ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --service-update' $0
+  ${If} $0 <> 0
+    MessageBox MB_ICONEXCLAMATION|MB_OK "界面已更新，但网络服务更新未完成。请打开设置，关闭并重新启用服务模式。"
+  ${EndIf}
+
   ; Copy external binaries
   {{#each binaries}}
     File /a "/oname={{this}}" "{{no-escape @key}}"

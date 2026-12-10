@@ -16,6 +16,7 @@ type Retain = unsafe extern "C" fn(*const *const c_char, usize) -> i32;
 type Collect = unsafe extern "C" fn(*mut Pair, usize) -> i32;
 type Error = unsafe extern "C" fn(*mut *const c_char);
 type Free = unsafe extern "C" fn(*const c_char);
+type HeartbeatAge = unsafe extern "C" fn(*const c_char) -> u64;
 
 pub struct Engine {
     library: Mutex<Option<Library>>,
@@ -98,6 +99,7 @@ impl Engine {
         let mut result = self.with_library(|library| unsafe {
             let collect = library.get::<Collect>(b"collect_network_infos").map_err(|error| error.to_string())?;
             let free = library.get::<Free>(b"free_string").map_err(|error| error.to_string())?;
+            let heartbeat = library.get::<HeartbeatAge>(b"network_heartbeat_age_ms").ok();
             let mut pairs = vec![Pair { key: std::ptr::null(), value: std::ptr::null() }; 256];
             let count = collect(pairs.as_mut_ptr(), pairs.len());
             let mut result = Map::new();
@@ -106,7 +108,18 @@ impl Engine {
                     let key = CStr::from_ptr(pair.key).to_string_lossy().into_owned();
                     if !pair.value.is_null() {
                         let raw = CStr::from_ptr(pair.value).to_bytes();
-                        if let Ok(value) = serde_json::from_slice(raw) { result.insert(key, value); }
+                        if let Ok(mut value) = serde_json::from_slice::<Value>(raw) {
+                            if let Some(heartbeat) = &heartbeat {
+                                let age = heartbeat(pair.key);
+                                if age != u64::MAX {
+                                    value["core_heartbeat_age_ms"] = Value::from(age);
+                                    if age > 15_000 && value.get("running").and_then(Value::as_bool) == Some(true) {
+                                        value["error_msg"] = Value::from("EasyTier 网络线程无响应，正在恢复连接");
+                                    }
+                                }
+                            }
+                            result.insert(key, value);
+                        }
                     }
                 }
                 if !pair.key.is_null() { free(pair.key); }
