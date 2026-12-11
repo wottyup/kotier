@@ -102,8 +102,11 @@ object EasyTierService {
 
     suspend fun startNetwork(config: NetworkConfig): EasyTierResult {
         if (!initialized) return EasyTierResult.fail("not initialized")
+        val context = appContext ?: return EasyTierResult.fail("app context unavailable")
+        var foregroundAcquired = false
 
         return try {
+            foregroundAcquired = NetworkForegroundService.acquire(context, config.instanceName)
             val result = backend.startNetwork(config)
             if (result.success) {
                 config.isRunning = true
@@ -114,11 +117,13 @@ object EasyTierService {
                 LogService.info("网络实例已启动: ${config.instanceName}", source = TAG)
                 EasyTierResult.ok()
             } else {
+                if (foregroundAcquired) NetworkForegroundService.release(context, config.instanceName)
                 val err = result.errorMessage.ifEmpty { "unknown error" }
                 LogService.error("网络实例启动失败: ${config.instanceName}, $err", source = TAG)
                 EasyTierResult.fail(err)
             }
         } catch (e: Exception) {
+            if (foregroundAcquired) NetworkForegroundService.release(context, config.instanceName)
             Log.e(TAG, "startNetwork error", e)
             LogService.error("startNetwork 异常: ${config.instanceName}, ${e.message}", source = TAG)
             EasyTierResult.fail(e.message ?: "exception")
@@ -150,6 +155,9 @@ object EasyTierService {
                     stopVpnServiceInternal(context, instanceName, force = true)
                 }
                 refreshRuntimeState()
+                if (context != null) {
+                    NetworkForegroundService.release(context, instanceName)
+                }
                 LogService.info("网络实例已停止: $instanceName", source = TAG)
                 EasyTierResult.ok()
             } else {
@@ -172,6 +180,7 @@ object EasyTierService {
                 val context = appContext
                 if (context != null) {
                     stopVpnServiceInternal(context, force = true)
+                    NetworkForegroundService.releaseAll(context)
                 } else {
                     Log.w(TAG, "unable to stop VPN service while stopping all networks: app context unavailable")
                 }
