@@ -8,6 +8,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -20,11 +21,14 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -36,6 +40,8 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Dns
@@ -72,9 +78,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -87,6 +95,8 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -301,6 +311,8 @@ fun HomePage() {
         Surface(
             modifier = Modifier
                 .padding(padding)
+                .consumeWindowInsets(padding)
+                .imePadding()
                 .fillMaxSize(),
             color = background,
         ) {
@@ -1597,6 +1609,7 @@ private fun DeviceRow(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ConfigRow(
     config: NetworkConfig,
@@ -1724,8 +1737,21 @@ private fun ConfigRow(
             )
             run {
                 val parsedPort = socksPortText.toIntOrNull()?.takeIf { it in 1024..65535 }
+                val focusManager = LocalFocusManager.current
+                val portRow = remember { BringIntoViewRequester() }
+                var portFocused by remember { mutableStateOf(false) }
+                if (portFocused) {
+                    val keyboardHeight = WindowInsets.ime.getBottom(LocalDensity.current)
+                    LaunchedEffect(keyboardHeight) {
+                        // Use the resized list viewport and reveal the whole row, including Save.
+                        if (keyboardHeight > 0) {
+                            withFrameNanos { }
+                            portRow.bringIntoView()
+                        }
+                    }
+                }
                 Row(
-                    modifier = Modifier.fillMaxWidth().height(42.dp),
+                    modifier = Modifier.fillMaxWidth().height(42.dp).bringIntoViewRequester(portRow),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -1741,7 +1767,7 @@ private fun ConfigRow(
                         BasicTextField(
                             value = socksPortText,
                             onValueChange = { socksPortText = it.filter(Char::isDigit).take(5) },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1f).onFocusChanged { portFocused = it.isFocused },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             textStyle = LocalTextStyle.current.copy(
@@ -1765,7 +1791,10 @@ private fun ConfigRow(
                     TextButton(
                         modifier = Modifier.width(56.dp).height(40.dp),
                         enabled = socksPortText.isBlank() || parsedPort != null,
-                        onClick = { onCoexistSettingsChanged(noTunEnabled, parsedPort ?: 0) },
+                        onClick = {
+                            focusManager.clearFocus()
+                            onCoexistSettingsChanged(noTunEnabled, parsedPort ?: 0)
+                        },
                         contentPadding = PaddingValues(0.dp),
                     ) {
                         Text("保存", fontSize = 13.sp)
