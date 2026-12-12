@@ -117,7 +117,10 @@ object EasyTierService {
                 LogService.info("网络实例已启动: ${config.instanceName}", source = TAG)
                 EasyTierResult.ok()
             } else {
-                if (foregroundAcquired) NetworkForegroundService.release(context, config.instanceName)
+                if (foregroundAcquired) {
+                    NetworkForegroundService.release(context, config.instanceName)
+                    _runtimeState.update { it.copy(runningInstances = it.runningInstances - config.instanceName) }
+                }
                 val err = result.errorMessage.ifEmpty { "unknown error" }
                 LogService.error("网络实例启动失败: ${config.instanceName}, $err", source = TAG)
                 EasyTierResult.fail(err)
@@ -204,13 +207,9 @@ object EasyTierService {
             LogService.warn("读取运行实例失败，保留上一次连接状态", source = TAG)
             return _runtimeState.value
         }
-        val runningInstances = collectRunningInstanceNames(networkInfoJson)
-        if (runningInstances.isEmpty() && _runtimeState.value.runningInstances.isNotEmpty()) {
-            LogService.warn("运行实例信息暂为空，保留上一次连接状态", source = TAG)
-            return _runtimeState.value
-        }
-
         _runtimeState.update { current ->
+            // Keep the last state only for a missing snapshot, never for an explicit core failure.
+            val runningInstances = collectRunningInstanceNames(networkInfoJson, current.runningInstances)
             current.copy(
                 runningInstances = runningInstances,
                 activeVpnInstanceName = current.activeVpnInstanceName?.takeIf { it in runningInstances }

@@ -504,7 +504,7 @@ private fun DashboardScreen(
 
             val result = EasyTierService.startNetwork(cfg)
             if (!result.success) {
-                Toast.makeText(context, "启动失败: ${result.errorMessage}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "启动失败: ${result.errorMessage}", Toast.LENGTH_LONG).show()
                 switchingInstance = null
                 return@launch
             }

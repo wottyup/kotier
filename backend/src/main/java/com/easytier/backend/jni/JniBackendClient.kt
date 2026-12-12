@@ -19,6 +19,8 @@ import com.easytier.data.NetworkConfig
 import com.easytier.data.NodeInfo
 import com.easytier.jni.EasyTierJNI
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -29,13 +31,36 @@ class JniBackendClient : BackendClient {
     private var initialized = false
     private var backendVersion = "unknown"
 
-    private fun isLocalSocksListening(port: Int): Boolean = try {
+    private fun socksReady(port: Int): Boolean = try {
         Socket().use { socket ->
-            socket.connect(InetSocketAddress("127.0.0.1", port), 300)
-            true
+            socket.connect(InetSocketAddress("127.0.0.1", port), 250)
+            socket.soTimeout = 500
+            socket.getOutputStream().write(byteArrayOf(5, 1, 0))
+            val input = socket.getInputStream()
+            input.read() == 5 && input.read() == 0
         }
-    } catch (_: Exception) {
+    } catch (_: java.io.IOException) {
         false
+    }
+
+    private suspend fun awaitCoexistStartup(config: NetworkConfig): Boolean {
+        val deadline = android.os.SystemClock.elapsedRealtime() + 5000L
+        do {
+            val info = try {
+                EasyTierJNI.collectNetworkInfos(16)?.let {
+                    JSONObject(it).optJSONObject("map")?.optJSONObject(config.instanceName)
+                }
+            } catch (_: org.json.JSONException) {
+                null
+            }
+            if (info != null) {
+                if (!info.isNull("error_msg") && info.optString("error_msg").isNotBlank()) return false
+                if (info.optBoolean("running", true) && info.optJSONObject("my_node_info") != null &&
+                    socksReady(config.clashSocksPort)) return true
+            }
+            delay(150)
+        } while (android.os.SystemClock.elapsedRealtime() < deadline)
+        return false
     }
 
     override fun initialize(): BackendResult {
@@ -108,7 +133,7 @@ class JniBackendClient : BackendClient {
         if (!initialized) return@withContext BackendResult.fail("not initialized")
 
         try {
-            val toml = config.toToml()
+            val toml = config.startupToml()
             val redactedToml = redactTomlSecrets(toml)
             Log.i(TAG, "启动网络实例: ${config.instanceName}")
             Log.i(TAG, "启动配置:\n$redactedToml")
@@ -120,17 +145,22 @@ class JniBackendClient : BackendClient {
             }
 
             Log.i(TAG, "配置校验通过: ${config.instanceName}")
-            var result = EasyTierJNI.runNetworkInstance(toml)
-            if (result != 0 && EasyTierJNI.getLastError() == "instance already exists") {
-                // An existing native instance must not be torn down just because the UI lost it.
-                // The local listener is a concrete liveness check for coexistence mode.
-                if (config.noTun && config.clashSocksPort > 0 &&
-                    isLocalSocksListening(config.clashSocksPort)) {
-                    config.isRunning = true
-                    return@withContext BackendResult.ok()
-                }
-            }
+            val result = EasyTierJNI.runNetworkInstance(toml)
             if (result == 0) {
+                if (config.noTun && config.clashSocksPort in 1024..65535) {
+                    var ready = false
+                    try {
+                        ready = awaitCoexistStartup(config)
+                    } finally {
+                        if (!ready) {
+                            config.isRunning = false
+                            withContext(NonCancellable) { stopNetwork(config.instanceName) }
+                        }
+                    }
+                    if (!ready) return@withContext BackendResult.fail(
+                        "共存服务未就绪，请检查组网配置和 SOCKS5 端口 ${config.clashSocksPort}"
+                    )
+                }
                 config.isRunning = true
                 Log.i(TAG, "网络实例已启动: ${config.instanceName}")
                 BackendResult.ok()
@@ -149,9 +179,11 @@ class JniBackendClient : BackendClient {
         if (!initialized) return@withContext BackendResult.fail("not initialized")
 
         try {
-            val infosJson = EasyTierJNI.collectNetworkInfos(16) ?: "{}"
-            val namesToRetain = collectRunningInstanceNames(infosJson)
-                .filter { it != instanceName }
+            // Retain other instances even if their startup is still in progress.
+            val infosJson = EasyTierJNI.collectNetworkInfos(16)
+                ?: return@withContext BackendResult.fail("无法读取网络实例列表")
+            val namesToRetain = JSONObject(infosJson).getJSONObject("map").keys().asSequence()
+                .filter { it != instanceName }.toList()
 
             val result = if (namesToRetain.isEmpty()) {
                 EasyTierJNI.stopAllInstances()

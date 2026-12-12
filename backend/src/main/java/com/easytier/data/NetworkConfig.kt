@@ -61,13 +61,13 @@ data class NetworkConfig(
     var customRoutes: MutableList<String> = mutableListOf(),
     var exitNodes: MutableList<String> = mutableListOf()
 ) {
-    fun toToml(): String = buildString {
+    fun toToml(coexistListenerPort: Int = 11011): String = buildString {
         val coexistMode = noTun && clashSocksPort in 1024..65535
         val effectiveListeners = if (coexistMode) {
             listenAddresses.map { address ->
                 when (address) {
-                    "tcp://0.0.0.0:11010" -> "tcp://0.0.0.0:11011"
-                    "udp://0.0.0.0:11010" -> "udp://0.0.0.0:11011"
+                    "tcp://0.0.0.0:11010" -> "tcp://0.0.0.0:$coexistListenerPort"
+                    "udp://0.0.0.0:11010" -> "udp://0.0.0.0:$coexistListenerPort"
                     else -> address
                 }
             }

@@ -137,14 +137,21 @@ fun collectNodeInfosFromJson(jsonStr: String, instanceName: String): List<NodeIn
     }
 }
 
-fun collectRunningInstanceNames(jsonStr: String): Set<String> {
+fun collectRunningInstanceNames(jsonStr: String, fallbackIfEmpty: Set<String> = emptySet()): Set<String> {
     return try {
-        val map = JSONObject(jsonStr).optJSONObject("map") ?: return emptySet()
+        val map = JSONObject(jsonStr).optJSONObject("map") ?: return fallbackIfEmpty
+        if (map.length() == 0) return fallbackIfEmpty
         buildSet {
-            map.keys().forEach { key -> add(key) }
+            map.keys().forEach { key ->
+                val instance = map.optJSONObject(key) ?: return@forEach
+                if (instance.optBoolean("running", true) &&
+                    (instance.isNull("error_msg") || instance.optString("error_msg").isBlank())) {
+                    add(key)
+                }
+            }
         }
     } catch (_: Exception) {
-        emptySet()
+        fallbackIfEmpty
     }
 }
 
