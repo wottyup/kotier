@@ -65,4 +65,4 @@ jobs:
           files: android/app/build/outputs/apk/release/*-release.apk
           generate_release_notes: false
           body_path: RELEASE_NOTES.md
-          prerelease: ${{ contains(github.ref_name, '-beta.') || contains(github.ref_name, '-dev.') }}
+          prerelease: false

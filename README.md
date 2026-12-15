@@ -85,6 +85,8 @@ SOCKS5 端口由 Kotier 提供，不是代理软件的外网代理端口。仅�
 
 本地安装包归档、依赖缓存、Windows 运行库和签名材料按忽略规则管理。Android 所需的 JNI 原生库位于 `backend/src/main/jniLibs/arm64-v8a/`。
 
+Android 与 Windows 安装包统一放在同一条 GitHub Release 中。发布标签标识整次发布，两端版本号分别从 APK、EXE 文件名识别，不要求相同。
+
 ## Android 开发与构建
 
 准备 JDK 17、Android SDK 35，可使用 Android Studio 打开 `android/`。在 `android/local.properties` 配置本机 SDK 路径，或使用 Android Studio 生成该文件。

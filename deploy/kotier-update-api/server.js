@@ -101,6 +101,8 @@ function selectLatestApk(releases) {
     apk,
     filename: safeAssetName(apk.name),
     versionCode,
+    version: /^kotier-v(.+)-[0-9]+-release[.]apk$/i.exec(apk.name)?.[1]
+      || String(release.tag_name).replace(/^v/i, ''),
   };
 }
 
@@ -193,12 +195,12 @@ async function ensureCached(apk) {
 }
 
 async function buildVersionInfo(req) {
-  const { release, apk, filename, versionCode } = await getLatestReleaseInfo();
+  const { release, apk, filename, versionCode, version } = await getLatestReleaseInfo();
   await ensureCached(apk);
   const origin = getPublicOrigin();
   const downloadUrl = `${origin}/download/${encodeURIComponent(filename)}`;
   return {
-    latest_version: String(release.tag_name).replace(/^v/i, ''),
+    latest_version: version,
     latest_version_code: versionCode,
     download_url: downloadUrl,
     source_download_url: apk.browser_download_url,

@@ -29,11 +29,15 @@ function compareVersion(left: Version, right: Version): number {
 export function latestDesktopRelease(releases: GitHubRelease[]): { version: string; url: string } | null {
   let latest: { version: string; url: string; parsed: Version } | null = null
   for (const release of releases) {
-    if (release.draft || !release.assets?.some(asset => /[.](exe|msi)$/i.test(asset.name))) continue
+    if (release.draft) continue
     if (!release.html_url?.startsWith('https://github.com/wottyup/kotier/releases/tag/')) continue
-    const parsed = parseVersion(release.tag_name)
-    if (!parsed || (latest && compareVersion(parsed, latest.parsed) <= 0)) continue
-    latest = { version: release.tag_name, url: release.html_url, parsed }
+    for (const asset of release.assets ?? []) {
+      const match = asset.name.match(/^Kotier_(.+)_x64-setup[.]exe$/i)
+      const version = match?.[1]
+      const parsed = version ? parseVersion(version) : null
+      if (!version || !parsed || (latest && compareVersion(parsed, latest.parsed) <= 0)) continue
+      latest = { version: `v${version}`, url: release.html_url, parsed }
+    }
   }
   return latest && { version: latest.version, url: latest.url }
 }

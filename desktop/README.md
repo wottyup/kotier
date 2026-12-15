@@ -2,6 +2,8 @@
 
 这是 Windows 桌面测试版 0.7.0-beta.1（基于 EasyTier 2.6.3 的稳定性修复版）。界面用 Vue 3、TypeScript 和 Vite 编写，Tauri 2 负责 Windows 窗口和本机 EasyTier FFI 调用。
 
+Android 与 Windows 在同一 GitHub Release 中提供各自的安装包，版本号分别管理。电脑版按 `Kotier_<版本>_x64-setup.exe` 识别可用更新，并核对 GitHub 提供的文件大小与 SHA-256。
+
 ## 开发模式
 
 从 F:\1code 工作区根目录运行：

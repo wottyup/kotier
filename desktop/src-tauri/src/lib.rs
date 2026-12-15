@@ -22,7 +22,7 @@ const UPDATE_MAX_BYTES: u64 = 200 * 1024 * 1024;
 #[derive(serde::Deserialize, Serialize)]
 struct DesktopUpdate { version: String, sha256: String, size: u64, url: String }
 #[derive(serde::Deserialize)]
-struct GitHubRelease { tag_name: String, draft: bool, assets: Vec<GitHubAsset> }
+struct GitHubRelease { draft: bool, assets: Vec<GitHubAsset> }
 #[derive(serde::Deserialize)]
 struct GitHubAsset { name: String, size: u64, digest: Option<String>, browser_download_url: String }
 
@@ -51,23 +51,24 @@ fn validate_update(update: &DesktopUpdate) -> Result<(), String> {
     Ok(())
 }
 
-fn desktop_asset(release: GitHubRelease) -> Result<Option<DesktopUpdate>, String> {
-    if release.draft || update_order(&release.tag_name).is_none() { return Ok(None); }
-    let expected_name = format!("kotier_{}_x64-setup.exe", release.tag_name.strip_prefix('v').unwrap_or(&release.tag_name)).to_ascii_lowercase();
-    let Some(asset) = release.assets.into_iter().find(|asset| {
+fn desktop_assets(release: GitHubRelease) -> Result<Vec<DesktopUpdate>, String> {
+    if release.draft { return Ok(Vec::new()); }
+    let mut updates = Vec::new();
+    for asset in release.assets {
         let name = asset.name.to_ascii_lowercase();
-        name == expected_name &&
-            asset.digest.as_deref().is_some_and(|digest| digest.starts_with("sha256:"))
-    }) else { return Ok(None); };
-    let digest = asset.digest.unwrap_or_default();
-    let update = DesktopUpdate {
-        version: release.tag_name,
-        sha256: digest.strip_prefix("sha256:").unwrap_or_default().to_ascii_lowercase(),
-        size: asset.size,
-        url: asset.browser_download_url,
-    };
-    validate_update(&update)?;
-    Ok(Some(update))
+        let Some(version) = name.strip_prefix("kotier_").and_then(|name| name.strip_suffix("_x64-setup.exe")) else { continue; };
+        if update_order(version).is_none() { continue; }
+        let Some(digest) = asset.digest.as_deref().and_then(|digest| digest.strip_prefix("sha256:")) else { continue; };
+        let update = DesktopUpdate {
+            version: format!("v{version}"),
+            sha256: digest.to_ascii_lowercase(),
+            size: asset.size,
+            url: asset.browser_download_url,
+        };
+        validate_update(&update)?;
+        updates.push(update);
+    }
+    Ok(updates)
 }
 
 fn github_releases(client: &reqwest::blocking::Client) -> Result<Vec<GitHubRelease>, String> {
@@ -80,9 +81,10 @@ fn github_releases(client: &reqwest::blocking::Client) -> Result<Vec<GitHubRelea
 fn fetch_desktop_update(client: &reqwest::blocking::Client) -> Result<Option<DesktopUpdate>, String> {
     let mut latest: Option<DesktopUpdate> = None;
     for release in github_releases(client)? {
-        if release.draft || update_order(&release.tag_name).is_none() { continue; }
-        if latest.as_ref().is_some_and(|found| update_order(&found.version) >= update_order(&release.tag_name)) { continue; }
-        if let Some(update) = desktop_asset(release)? { latest = Some(update); }
+        for update in desktop_assets(release)? {
+            if latest.as_ref().is_some_and(|found| update_order(&found.version) >= update_order(&update.version)) { continue; }
+            latest = Some(update);
+        }
     }
     Ok(latest)
 }
@@ -164,8 +166,8 @@ async fn install_desktop_update(app: tauri::AppHandle, version: String) -> Resul
     let expected: DesktopUpdate = tauri::async_runtime::spawn_blocking(move || {
         let client = desktop_update_client(8)?;
         for release in github_releases(&client)? {
-            if release.tag_name == requested_version {
-                if let Some(update) = desktop_asset(release)? { return Ok(update); }
+            for update in desktop_assets(release)? {
+                if update.version == requested_version { return Ok(update); }
             }
         }
         Err("GitHub 上找不到对应版本的 Windows 安装包".to_string())
