@@ -54,8 +54,15 @@ if (devSequence < 1) {
     throw GradleException("devSequence in android/version.properties must be a positive integer")
 }
 val isReleaseVersion = appVersionProperties.getProperty("releaseBuild").toBoolean()
-val appVersionCode = appVersionBaseCode + devSequence - 1 + if (isReleaseVersion) 1 else 0
-val appVersionName = if (isReleaseVersion) appVersionBase else "$appVersionBase-dev.$devSequence"
+val releaseChannel = appVersionProperties.getProperty("releaseChannel", if (isReleaseVersion) "stable" else "dev")
+val betaSequence = appVersionProperties.getProperty("betaSequence", "1").toInt()
+require(releaseChannel in setOf("dev", "beta", "stable") && betaSequence > 0) { "Invalid release channel or beta sequence" }
+val appVersionCode = if (releaseChannel == "dev") appVersionBaseCode + devSequence - 1 else appVersionBaseCode
+val appVersionName = when (releaseChannel) {
+    "stable" -> appVersionBase
+    "beta" -> "$appVersionBase-beta.$betaSequence"
+    else -> "$appVersionBase-dev.$devSequence"
+}
 
 base {
     archivesName.set("kotier-v${appVersionName}-${appVersionCode}")
@@ -123,7 +130,7 @@ android {
     }
 }
 
-if (isCoexistTestBuild && !isReleaseVersion) {
+if (isCoexistTestBuild && releaseChannel == "dev") {
     val advanceDevSequenceTask = tasks.register("advanceCoexistDevSequence") {
         doLast {
             val versionFile = rootProject.file("version.properties")

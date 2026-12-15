@@ -124,7 +124,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
-import com.easytier.BuildConfig
 import com.easytier.R
 import com.easytier.backend.collectProxyCidrsFromJson
 import com.easytier.data.NetworkConfig
@@ -346,7 +345,6 @@ private fun DashboardScreen(
     val scope = rememberCoroutineScope()
     val runtimeState by EasyTierService.runtimeState.collectAsState()
     val isDarkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    val isCoexistTestBuild = BuildConfig.COEXIST_TEST_BUILD
 
     var configs by remember { mutableStateOf(sanitizeDashboardConfigs(repo.loadNetworkConfigs())) }
     var nodes by remember { mutableStateOf<List<NodeInfo>>(emptyList()) }
@@ -381,8 +379,6 @@ private fun DashboardScreen(
     var editDisableP2pState by rememberSaveable { mutableStateOf(false) }
     var editLatencyFirstState by rememberSaveable { mutableStateOf(false) }
     var editPrivateModeState by rememberSaveable { mutableStateOf(true) }
-    var editNoTunState by rememberSaveable { mutableStateOf(false) }
-    var editClashSocksPortState by rememberSaveable { mutableStateOf("") }
     var editDisableIpv6State by rememberSaveable { mutableStateOf(false) }
     var editDisableUdpHpState by rememberSaveable { mutableStateOf(false) }
     var editDisableTcpHpState by rememberSaveable { mutableStateOf(false) }
@@ -787,8 +783,6 @@ private fun DashboardScreen(
                 editDisableP2pState = cfg.disableP2p && !cfg.p2pOnly
                 editLatencyFirstState = cfg.latencyFirst
                 editPrivateModeState = cfg.privateMode
-                editNoTunState = cfg.noTun
-                editClashSocksPortState = cfg.clashSocksPort.takeIf { it > 0 }?.toString() ?: ""
                 editDisableIpv6State = cfg.disableIpv6
                 editDisableUdpHpState = cfg.disableUdpHolePunching
                 editDisableTcpHpState = cfg.disableTcpHolePunching
@@ -831,10 +825,6 @@ private fun DashboardScreen(
                             disableP2p = editDisableP2pState && !editP2pOnlyState
                             latencyFirst = editLatencyFirstState
                             privateMode = editPrivateModeState
-                            if (!isCoexistTestBuild) {
-                                noTun = editNoTunState
-                                clashSocksPort = editClashSocksPortState.toIntOrNull()?.takeIf { it in 1024..65535 } ?: 0
-                            }
                             disableIpv6 = editDisableIpv6State
                             disableUdpHolePunching = editDisableUdpHpState
                             disableTcpHolePunching = editDisableTcpHpState
@@ -972,18 +962,6 @@ private fun DashboardScreen(
                             }
                             SwitchRow("低延迟优先", editLatencyFirstState) { editLatencyFirstState = it }
                             SwitchRow("私有模式", editPrivateModeState) { editPrivateModeState = it }
-                            if (!isCoexistTestBuild) {
-                                SwitchRow("无 TUN 模式", editNoTunState) { editNoTunState = it }
-                                OutlinedTextField(
-                                    value = editClashSocksPortState,
-                                    onValueChange = { editClashSocksPortState = it.filter(Char::isDigit).take(5) },
-                                    label = { Text("Clash 共存 SOCKS5 端口") },
-                                    supportingText = {
-                                        Text(if (editNoTunState) "填 1024–65535，仅监听本机；留空表示关闭" else "端口会保留；开启无 TUN 后生效")
-                                    },
-                                    singleLine = true,
-                                )
-                            }
                             SwitchRow("禁用 IPv6", editDisableIpv6State) { editDisableIpv6State = it }
                             SwitchRow("禁用 UDP 打洞", editDisableUdpHpState) { editDisableUdpHpState = it }
                             SwitchRow("禁用 TCP 打洞", editDisableTcpHpState) { editDisableTcpHpState = it }
@@ -1326,7 +1304,7 @@ private fun DashboardScreen(
                             ConfigRow(
                                 config = cfg,
                                 isRunning = isCfgRunning,
-                                coexistSettingsEnabled = isCoexistTestBuild,
+                                coexistSettingsEnabled = true,
                                 onCoexistSettingsChanged = { noTun, socksPort ->
                                     saveCoexistSettings(cfg, noTun, socksPort)
                                 },

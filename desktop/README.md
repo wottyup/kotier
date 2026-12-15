@@ -1,6 +1,6 @@
 # Kotier Windows 桌面端
 
-这是 Windows 桌面版 0.7.0-dev.10（基于 EasyTier 2.6.3 的稳定性修复版）。界面用 Vue 3、TypeScript 和 Vite 编写，Tauri 2 负责 Windows 窗口和本机 EasyTier FFI 调用。
+这是 Windows 桌面测试版 0.7.0-beta.1（基于 EasyTier 2.6.3 的稳定性修复版）。界面用 Vue 3、TypeScript 和 Vite 编写，Tauri 2 负责 Windows 窗口和本机 EasyTier FFI 调用。
 
 ## 开发模式
 

@@ -104,6 +104,8 @@ cd android
 
 共存测试变体使用独立的应用包名，可以与普通版并存；当前构建脚本会在共存 Debug 构建结束后更新下一次的开发序号。版本配置见 [android/version.properties](android/version.properties)。
 
+公开测试版使用原应用名称 Kotier、原包名与正式签名，并在节点列表提供无 TUN 与 SOCKS5 设置。`releaseChannel=beta`、`betaSequence=1` 对应 `4.2.48-beta.1`；`versionCode` 独立递增，后续正式版同样需要更高的版本代码。
+
 Release 构建需要先准备自己的签名文件，并参照 [签名配置示例](android/keystore.properties.example) 创建 `android/keystore.properties`，然后运行：
 
 ```powershell

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Kotier",
-  "version": "0.7.0-dev.10",
+  "version": "0.7.0-beta.1",
   "identifier": "app.wotty.kotier.desktop.web",
   "build": {
     "beforeDevCommand": "pnpm dev",

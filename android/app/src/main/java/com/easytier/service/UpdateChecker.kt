@@ -187,13 +187,21 @@ class UpdateChecker(private val context: Context) {
             .trim()
 
     private fun compareVersions(v1: String, v2: String): Int {
-        val parts1 = v1.split(".").map { it.toIntOrNull() ?: 0 }
-        val parts2 = v2.split(".").map { it.toIntOrNull() ?: 0 }
+        fun parts(value: String): List<Int> {
+            val match = Regex("^v?(\\d+)\\.(\\d+)\\.(\\d+)(?:-(dev|beta)\\.(\\d+))?$").matchEntire(value)
+                ?: return value.split(".").map { it.toIntOrNull() ?: 0 }
+            return match.groupValues.slice(1..3).map { it.toInt() } + listOf(
+                when (match.groupValues[4]) { "dev" -> 0; "beta" -> 1; else -> 2 },
+                match.groupValues[5].toIntOrNull() ?: 0,
+            )
+        }
+        val parts1 = parts(v1)
+        val parts2 = parts(v2)
         val maxLen = maxOf(parts1.size, parts2.size)
         for (i in 0 until maxLen) {
             val a = parts1.getOrElse(i) { 0 }
             val b = parts2.getOrElse(i) { 0 }
-            if (a != b) return a - b
+            if (a != b) return a.compareTo(b)
         }
         return 0
     }
