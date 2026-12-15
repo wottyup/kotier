@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
 
-const REPO = 'sevencnup/wotty-kotierapp';
+const REPO = 'wottyup/kotier';
 const PORT = 8080;
 const CACHE_TTL_MS = 60_000;
 const CACHE_DIR = process.env.KOTIER_APK_CACHE_DIR || '/data/apk';
@@ -197,19 +197,15 @@ async function buildVersionInfo(req) {
     source_download_url: apk.browser_download_url,
     // 4245 客户端只读取前 500 个字符，项目网站必须放在最前面。
     // 使用纯文本 URL，旧版客户端没有 Markdown 链接点击处理，但用户可以直接复制。
-    release_notes: buildCompactReleaseNotes(),
+    release_notes: buildReleaseNotes(release.body),
   };
 }
 
-function buildCompactReleaseNotes() {
+function buildReleaseNotes(body) {
   return [
     '项目网站：https://k.wotty.app',
     '',
-    '本次更新：',
-    '- 更换 Kotier 图标。',
-    '- 节点列表支持三点菜单，可单独选择设备图标。',
-    '- 更新弹窗提供下载入口。',
-    '- 使用正式签名并改进更新识别与缓存。',
+    typeof body === 'string' && body.trim() ? body.trim() : '暂无更新说明。',
     '',
     '如果遇到签名不一致，请手动下载安装包并更新。',
   ].join('\n');
