@@ -36,11 +36,11 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
-function fetchLatestRelease() {
+function fetchReleases() {
   return new Promise((resolve, reject) => {
     const request = https.request({
       hostname: 'api.github.com',
-      path: `/repos/${REPO}/releases/latest`,
+      path: `/repos/${REPO}/releases?per_page=100`,
       method: 'GET',
       headers: {
         Accept: 'application/vnd.github+json',
@@ -78,23 +78,30 @@ function getPublicOrigin() {
 }
 
 function getLatestReleaseInfo() {
-  return fetchLatestRelease().then((release) => {
-    const apkAssets = (release.assets || []).filter((asset) =>
-      typeof asset.name === 'string' && asset.name.toLowerCase().endsWith('.apk')
-    );
-    const apk = apkAssets
-      .map((asset) => ({ asset, versionCode: extractVersionCode(asset.name) }))
-      .sort((a, b) => b.versionCode - a.versionCode)[0]?.asset;
-    if (!release.tag_name || !apk?.browser_download_url) {
-      throw new Error('Latest GitHub Release has no APK asset');
-    }
-    return {
-      release,
-      apk,
-      filename: safeAssetName(apk.name),
-      versionCode: extractVersionCode(apk.name),
-    };
-  });
+  return fetchReleases().then(selectLatestApk);
+}
+
+function selectLatestApk(releases) {
+  if (!Array.isArray(releases)) {
+    throw new Error('GitHub Releases response must be an array');
+  }
+  const latest = releases
+    .filter((release) => !release.draft && !release.prerelease && release.tag_name)
+    .flatMap((release) => (release.assets || [])
+      .filter((asset) => typeof asset.name === 'string' && asset.browser_download_url)
+      .map((asset) => ({ release, apk: asset, versionCode: extractVersionCode(asset.name) })))
+    .filter((candidate) => candidate.versionCode >= 0)
+    .sort((a, b) => b.versionCode - a.versionCode)[0];
+  if (!latest) {
+    throw new Error('GitHub Releases has no published Android release APK');
+  }
+  const { release, apk, versionCode } = latest;
+  return {
+    release,
+    apk,
+    filename: safeAssetName(apk.name),
+    versionCode,
+  };
 }
 
 function extractVersionCode(name) {
