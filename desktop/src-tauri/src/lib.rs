@@ -4,6 +4,8 @@ mod engine;
 #[cfg(windows)]
 mod helper;
 #[cfg(windows)]
+mod health;
+#[cfg(windows)]
 mod service;
 #[cfg(all(test, windows))]
 mod engine_recovery_tests;
@@ -14,6 +16,43 @@ use serde_json::{json, Map, Value};
 use std::{fs::{self, File}, io::{Read, Write}, path::PathBuf, sync::{Arc, Mutex}};
 use sha2::{Digest, Sha256};
 use tauri::Manager;
+use std::sync::{OnceLock, atomic::{AtomicBool, Ordering}};
+use std::time::Instant;
+
+static FIRST_FRAME: AtomicBool = AtomicBool::new(false);
+static GUI_START: OnceLock<Instant> = OnceLock::new();
+static WEBVIEW_SETUP: OnceLock<Instant> = OnceLock::new();
+
+#[tauri::command]
+fn window_ready(app: tauri::AppHandle) {
+    let fallback_shown = FIRST_FRAME.swap(true, Ordering::AcqRel);
+    if !fallback_shown { show_main_window(&app); }
+    // Keep one local timing sample so a slow WebView can be distinguished
+    // from a slow frontend without recording any configuration or peers.
+    let (Some(start), Some(setup)) = (GUI_START.get(), WEBVIEW_SETUP.get()) else { return; };
+    let setup_ms = setup.duration_since(*start).as_millis();
+    let mounted_ms = start.elapsed().as_millis();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Ok(dir) = config::data_dir() {
+            let _ = fs::write(dir.join("desktop-startup.log"), format!("setup_ms={setup_ms} mounted_ms={mounted_ms} fallback_shown={fallback_shown}"));
+        }
+    });
+}
+
+#[cfg(windows)]
+fn gui_activation() -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::{Foundation::{GetLastError, ERROR_ALREADY_EXISTS}, System::Threading::{CreateEventW, SetEvent}};
+    // One GUI per interactive session and user. Helpers and SCM never enter here.
+    let name = format!(r"Local\Kotier.Desktop.{}", service::current_sid().ok()?);
+    let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+    if event.is_null() { return None; }
+    let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    let owned = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(event) };
+    if existed && unsafe { SetEvent(event) } != 0 { std::process::exit(0); }
+    Some(owned)
+}
 
 struct AppState { engine: Arc<Engine>, one_click: Mutex<Option<Value>>, resume_error: Mutex<Option<String>> }
 const UPDATE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -257,82 +296,66 @@ struct Snapshot {
 }
 
 #[tauri::command]
+async fn local_profiles() -> Result<Vec<Value>, String> {
+    tauri::async_runtime::spawn_blocking(|| config::load("networks.json")).await.map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn snapshot(state: tauri::State<'_, AppState>) -> Result<Snapshot, String> {
     let engine = Arc::clone(&state.engine);
     let one_click = state.one_click.lock().map_err(|_| "联机状态不可用")?.clone();
     let resume_error = state.resume_error.lock().map_err(|_| "网络恢复状态不可用")?.clone();
-    #[cfg(windows)]
-    let service_status = service::status();
-    #[cfg(not(windows))]
-    let service_status = ();
-    #[cfg(windows)]
-    let service_enabled = service_status.installed;
-    #[cfg(not(windows))]
-    let service_enabled = false;
-    let (available, runtime, resume_error, service_status, one_click) = run_engine(engine, move |engine| {
+    run_engine(engine, move |engine| {
         #[cfg(windows)]
-        if service_enabled {
-            let mut service_status = service_status;
-            let (available, runtime, error, room) = service::snapshot(&mut service_status);
-            return Ok((available, runtime, error, service_status, room));
-        }
-        let available = engine.available();
-        let runtime = if available { engine.collect()? } else {
+        let mut service_status = service::status();
+        #[cfg(windows)]
+        let use_service = service_status.installed || service_status.error.is_some();
+        #[cfg(not(windows))]
+        let use_service = false;
+        let (available, runtime, resume_error, one_click) = if use_service {
             #[cfg(windows)]
-            if engine.using_remote() { return Err("管理员后台无响应，请重新运行网络".into()); }
-            Map::new()
+            { service::snapshot(&mut service_status) }
+            #[cfg(not(windows))]
+            { unreachable!() }
+        } else {
+            let available = engine.available();
+            let runtime = if available { engine.collect()? } else {
+                #[cfg(windows)]
+                if engine.using_remote() { return Err("管理员后台无响应，请重新运行网络".into()); }
+                Map::new()
+            };
+            (available, runtime, resume_error, one_click)
         };
-        Ok((available, runtime, resume_error, service_status, one_click))
-    }).await?;
-    Ok(Snapshot {
-        profiles: config::load("networks.json")?,
-        favorites: config::load("servers.json")?,
-        device_icons: config::load("device-icons.json")?.into_iter().next().and_then(|value| value.as_object().cloned()).unwrap_or_default(),
-        runtime,
-        core_available: available,
-        data_directory: config::data_dir()?.display().to_string(),
-        autostart: autostart_enabled(),
-        auto_reconnect: reconnect_enabled()?,
-        #[cfg(windows)]
-        service: service_status,
-        one_click,
-        resume_error,
-    })
+        Ok(Snapshot {
+            profiles: config::load("networks.json")?,
+            favorites: config::load("servers.json")?,
+            device_icons: config::load("device-icons.json")?.into_iter().next().and_then(|value| value.as_object().cloned()).unwrap_or_default(),
+            runtime,
+            core_available: available,
+            data_directory: config::data_dir()?.display().to_string(),
+            autostart: autostart_enabled(),
+            auto_reconnect: reconnect_enabled()?,
+            #[cfg(windows)]
+            service: service_status,
+            one_click,
+            resume_error,
+        })
+    }).await
 }
 
 #[tauri::command]
-async fn probe_peers(source: String, targets: Vec<String>) -> Result<bool, String> {
+async fn probe_peers(source: String, targets: Vec<String>) -> Result<Option<bool>, String> {
     #[cfg(windows)]
     {
-        use std::{net::Ipv4Addr, os::windows::process::CommandExt, process::{Command, Stdio}};
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-
-        let source: Ipv4Addr = source.parse().map_err(|_| "本机虚拟 IP 无效")?;
-        let targets = targets.into_iter().take(3)
-            .map(|target| target.parse::<Ipv4Addr>().map_err(|_| "内网设备 IP 无效".to_owned()))
+        use std::net::Ipv4Addr;
+        let source = source.parse::<Ipv4Addr>().map_err(|_| "本机虚拟 IP 无效")?;
+        let targets = targets.iter().take(3).map(|target| target.parse::<Ipv4Addr>().map_err(|_| "内网设备 IP 无效"))
             .collect::<Result<Vec<_>, _>>()?;
-        if targets.is_empty() { return Err("没有可检测的内网设备".into()); }
-
-        return tauri::async_runtime::spawn_blocking(move || {
-            for target in targets {
-                let source_text = source.to_string();
-                let target_text = target.to_string();
-                let status = Command::new("ping.exe")
-                    .args(["-n", "1", "-w", "1000", "-S", source_text.as_str(), target_text.as_str()])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status().map_err(|error| format!("内网连通性检测失败：{error}"))?;
-                if status.success() { return Ok(true); }
-            }
-            Ok(false)
-        }).await.map_err(|error| format!("内网连通性检测任务失败：{error}"))?;
+        tauri::async_runtime::spawn_blocking(move || health::probe(source, &targets))
+            .await.map_err(|error| format!("内网连通性检测任务失败：{error}"))
     }
     #[cfg(not(windows))]
-    {
-        let _ = (source, targets);
-        Err("内网连通性检测只支持 Windows".into())
-    }
+    { let _ = (source, targets); Ok(None) }
 }
 
 #[tauri::command]
@@ -410,7 +433,11 @@ async fn stop_engine(engine: Arc<Engine>, instance: String) -> Result<bool, Stri
         let emergency = engine.remote_abort_handle()?;
         let expected = emergency.clone();
         let stop = run_engine(Arc::clone(&engine), move |engine| engine.stop_with_expected_remote(&instance, expected));
-        match tokio::time::timeout(std::time::Duration::from_secs(4), stop).await {
+        // Give the core time to close its TUN cleanly. A blocked status RPC
+        // cannot hold the last network open until the socket timeout expires.
+        let shared = engine.active_instances()?.len() > 1;
+        let grace = std::time::Duration::from_millis(if shared { 3500 } else { 850 });
+        match tokio::time::timeout(grace, stop).await {
             Ok(result) => {
                 let stopped_all = emergency.as_ref().is_some_and(|handle| handle.has_exited());
                 result?;
@@ -418,8 +445,10 @@ async fn stop_engine(engine: Arc<Engine>, instance: String) -> Result<bool, Stri
             }
             Err(_) => {
                 if let Some(handle) = emergency {
-                    handle.abort()?;
-                    run_engine(engine, move |engine| engine.clear_stopped_remote(&handle)).await?;
+                    run_engine(engine, move |engine| {
+                        handle.abort()?;
+                        engine.clear_stopped_remote(&handle)
+                    }).await?;
                     return Ok(true);
                 }
                 return Err("网络后台启动尚未完成，请稍后重试关闭".into());
@@ -546,9 +575,14 @@ fn js_object_to_json(raw: &str) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn public_nodes() -> Result<Vec<Value>, String> {
+async fn public_nodes() -> Result<Vec<Value>, String> {
+    tauri::async_runtime::spawn_blocking(fetch_public_nodes).await.map_err(|error| error.to_string())?
+}
+
+fn fetch_public_nodes() -> Result<Vec<Value>, String> {
     let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(20)).build().map_err(|error| error.to_string())?;
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(7)).build().map_err(|error| error.to_string())?;
     let html = client.get("https://info.qtet.cn/uptime/status/easytier")
         .send().map_err(|error| error.to_string())?
         .text().map_err(|error| error.to_string())?;
@@ -749,6 +783,7 @@ fn restore_on_login(app: tauri::AppHandle) {
 }
 
 pub fn run() {
+    let launched = Instant::now();
     #[cfg(windows)]
     if let Some(result) = service::entry() {
         if let Err(error) = result { eprintln!("Kotier 网络服务：{error}"); std::process::exit(1); }
@@ -759,6 +794,9 @@ pub fn run() {
         if let Err(error) = helper::run(&argument) { eprintln!("Kotier 管理员后台退出：{error}"); }
         return;
     }
+    #[cfg(windows)]
+    let activation = gui_activation();
+    let _ = GUI_START.set(launched);
     // WebView2 environment variables override Tauri configuration. Never share a
     // profile inherited from another app or across Windows integrity levels.
     let webview_directory = config::data_dir().expect("找不到 Kotier 数据目录").join({
@@ -768,6 +806,13 @@ pub fn run() {
         { "webview-user" }
     });
     std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &webview_directory);
+    #[cfg(not(debug_assertions))]
+    if let Ok(args) = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") {
+        // Do not inherit the development browser's debugging port in an install.
+        if args.trim().starts_with("--remote-debugging-port=") && args.split_whitespace().count() == 1 {
+            std::env::remove_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
+        }
+    }
     tauri::Builder::default()
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -776,7 +821,8 @@ pub fn run() {
                 if let Err(error) = window.hide() { eprintln!("Kotier 隐藏窗口失败：{error}"); }
             }
         })
-        .setup(|app| {
+        .setup(move |app| {
+            let _ = WEBVIEW_SETUP.set(Instant::now());
             use tauri::{menu::{Menu, MenuItem}, tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}};
             let packaged = app.path().resolve("easytier_ffi.dll", tauri::path::BaseDirectory::Resource).ok();
             let developer = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime/easytier_ffi.dll");
@@ -802,8 +848,24 @@ pub fn run() {
                 });
             if let Some(icon) = app.default_window_icon() { tray = tray.icon(icon.clone()); }
             tray.build(app)?;
+            // A failed frontend load must not strand an invisible process.
+            let fallback = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                if !FIRST_FRAME.swap(true, Ordering::AcqRel) { show_main_window(&fallback); }
+            });
             #[cfg(windows)]
             {
+                if let Some(event) = activation {
+                    let handle = app.handle().clone();
+                    std::thread::spawn(move || {
+                        use std::os::windows::io::AsRawHandle;
+                        use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::{WaitForSingleObject, INFINITE}};
+                        while unsafe { WaitForSingleObject(event.as_raw_handle(), INFINITE) } == WAIT_OBJECT_0 {
+                            if FIRST_FRAME.load(Ordering::Acquire) { show_main_window(&handle); }
+                        }
+                    });
+                }
                 if std::env::args().any(|argument| argument == "--login-start") {
                     let handle = app.handle().clone();
                     std::thread::spawn(move || restore_on_login(handle));
@@ -811,7 +873,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![snapshot, probe_peers, new_profile, save_profile, delete_profile, import_profile,
+        .invoke_handler(tauri::generate_handler![window_ready, local_profiles, snapshot, probe_peers, new_profile, save_profile, delete_profile, import_profile,
             start_profile, stop_profile, save_favorites, start_one_click, stop_one_click,
             public_nodes, open_config_dir, open_project_site, open_project_repository, open_community_status,
             check_desktop_update, download_desktop_update, install_desktop_update, set_autostart, set_auto_reconnect, set_service_mode, save_device_icons, exit_app])

@@ -35,8 +35,18 @@ pub fn connected(pipe: &File) -> Result<bool, String> {
 
 pub fn client(expected_pid: u32) -> Result<File, String> {
     // Identification prevents a counterfeit server from impersonating this client.
-    let file = OpenOptions::new().access_mode(CLIENT_ACCESS).security_qos_flags(0x0010_0000 | 0x0001_0000)
-        .open(NAME).map_err(|error| format!("无法连接 Kotier 网络服务：{error}"))?;
+    // The service creates its next listener after accepting the previous
+    // request. A control command can arrive in that short gap during polling.
+    let deadline = Instant::now() + Duration::from_millis(600);
+    let file = loop {
+        match OpenOptions::new().access_mode(CLIENT_ACCESS).security_qos_flags(0x0010_0000 | 0x0001_0000).open(NAME) {
+            Ok(file) => break file,
+            Err(error) if matches!(error.raw_os_error(), Some(231 | 2)) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            Err(error) => return Err(format!("无法连接 Kotier 网络服务：{error}")),
+        }
+    };
     let mut pid = 0;
     if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pid) } == 0 || pid != expected_pid {
         return Err("网络服务身份不匹配，请重新启动服务".into());

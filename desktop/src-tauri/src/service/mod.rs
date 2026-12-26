@@ -51,7 +51,7 @@ fn save_config(config: &ServiceConfig) -> Result<(), String> {
 
 fn wide(value: impl AsRef<OsStr>) -> Vec<u16> { value.as_ref().encode_wide().chain(Some(0)).collect() }
 
-fn current_sid() -> Result<String, String> {
+pub(crate) fn current_sid() -> Result<String, String> {
     use windows_sys::Win32::{Foundation::LocalFree, Security::{Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER}, System::Threading::{GetCurrentProcess, OpenProcessToken}};
     let mut raw = std::ptr::null_mut();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 { return Err(std::io::Error::last_os_error().to_string()); }
@@ -94,7 +94,12 @@ pub fn request(command: &str, value: Value) -> Result<Value, String> {
     let status = system_status()?.ok_or("尚未启用网络服务")?;
     if status.current_state != ServiceState::Running { return Err("网络服务未运行，请到设置中启动服务".into()); }
     let pid = status.process_id.ok_or("网络服务尚未就绪")?;
-    let deadline = Instant::now() + Duration::from_secs(22);
+    let deadline = Instant::now() + Duration::from_secs(match command {
+        "instances" => 1,
+        "snapshot" => 3,
+        "stop" => 8,
+        _ => 18,
+    });
     let mut channel = pipe::client(pid)?;
     pipe::send(&mut channel, &json!({ "command": command, "value": value }), deadline, None)?;
     let response = pipe::receive(&mut channel, deadline, None)?;
@@ -112,11 +117,15 @@ pub fn snapshot(status: &mut Status) -> (bool, serde_json::Map<String, Value>, O
         Ok(snapshot) => (snapshot["core_available"].as_bool().unwrap_or(false), snapshot["runtime"].as_object().cloned().unwrap_or_default(), snapshot["resume_error"].as_str().map(str::to_owned), snapshot.get("one_click").filter(|value| !value.is_null()).cloned()),
         Err(error) => {
             status.error = Some(error.clone());
+            // Desired connections are not evidence of running instances. If
+            // the status channel is blocked, ask for the control-plane list.
             let mut runtime = serde_json::Map::new();
-            if let Ok(config) = load_config() {
-                for name in config.desired { runtime.insert(name, json!({ "running": false, "error_msg": error })); }
+            if let Ok(names) = request("instances", Value::Null) {
+                for name in names.as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    runtime.insert(name.to_owned(), json!({ "running": false }));
+                }
             }
-            (true, runtime, Some(error), None)
+            (false, runtime, Some(error), None)
         }
     }
 }

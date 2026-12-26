@@ -58,6 +58,11 @@ impl Engine {
     #[cfg(windows)]
     fn prepare_remote(&self, remote: &mut Option<RemoteEngine>, require_admin: bool) -> Result<(), String> {
         let mut configs = self.remote_configs.lock().map_err(|_| "网络恢复配置不可用")?;
+        if let Some(connection) = remote.as_ref().filter(|connection| connection.is_poisoned() && configs.is_empty()) {
+            // A timed-out first launch has no switch to stop it from the UI.
+            // Never reuse its delayed reply or disrupt a different network.
+            connection.abort()?;
+        }
         if remote.as_ref().is_some_and(RemoteEngine::has_exited) {
             *remote = None;
             *self.remote_abort.lock().map_err(|_| "管理员后台恢复锁不可用")? = None;
@@ -89,6 +94,7 @@ impl Engine {
             *remote = Some(replacement);
             return Ok(());
         }
+        drop(configs);
         let connection = helper::launch(require_admin)?;
         *self.remote_abort.lock().map_err(|_| "管理员后台恢复锁不可用")? = Some(connection.abort_handle());
         *remote = Some(connection);
@@ -109,6 +115,13 @@ impl Engine {
                     if !pair.value.is_null() {
                         let raw = CStr::from_ptr(pair.value).to_bytes();
                         if let Ok(mut value) = serde_json::from_slice::<Value>(raw) {
+                            // These duplicate peer/route details or contain raw event
+                            // payloads. Neither the UI nor recovery consumes them.
+                            if let Some(info) = value.as_object_mut() {
+                                info.remove("peer_route_pairs");
+                                info.remove("foreign_network_summary");
+                                info.remove("events");
+                            }
                             if let Some(heartbeat) = &heartbeat {
                                 let age = heartbeat(pair.key);
                                 if age != u64::MAX {
@@ -118,6 +131,8 @@ impl Engine {
                                     }
                                 }
                             }
+                            #[cfg(windows)]
+                            crate::health::annotate_adapter(&mut value);
                             result.insert(key, value);
                         }
                     }
@@ -186,6 +201,11 @@ impl Engine {
     pub fn collect(&self) -> Result<Map<String, Value>, String> {
         #[cfg(windows)]
         if self.isolated {
+            // No instance needs a status RPC after stop or a failed first start.
+            // Do not block the next attempt on an idle helper's health.
+            if self.remote_configs.lock().map_err(|_| "网络恢复配置不可用")?.is_empty() {
+                return Ok(Map::new());
+            }
             let mut remote = self.remote.lock().map_err(|_| "管理员后台锁不可用")?;
             if remote.as_ref().is_some_and(RemoteEngine::has_exited) { return Err("管理员后台已退出，网络连接状态已失效；请关闭网络后重试".into()); }
             if remote.as_ref().is_some_and(RemoteEngine::is_poisoned) { return Err("网络后台无响应，请关闭网络后重试".into()); }
@@ -216,7 +236,17 @@ impl Engine {
             let mut remote = self.remote.lock().map_err(|_| "管理员后台锁不可用")?;
             self.prepare_remote(&mut remote, require_admin)?;
             if let Some(connection) = remote.as_mut() {
-                connection.request("start", Some(config))?;
+                if self.remote_configs.lock().map_err(|_| "网络恢复配置不可用")?.get(&name).is_some_and(|current| current == config) {
+                    return Ok(());
+                }
+                if let Err(error) = connection.request("start", Some(config)) {
+                    if connection.is_poisoned() && self.remote_configs.lock().map_err(|_| "网络恢复配置不可用")?.is_empty() {
+                        connection.abort()?;
+                        *remote = None;
+                        *self.remote_abort.lock().map_err(|_| "管理员后台恢复锁不可用")? = None;
+                    }
+                    return Err(error);
+                }
                 self.remote_configs.lock().map_err(|_| "网络恢复配置不可用")?.insert(name, config.to_owned());
                 return Ok(());
             }

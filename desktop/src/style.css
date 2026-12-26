@@ -428,6 +428,9 @@ body,button,input,textarea,select{font-family:'Microsoft YaHei UI','Microsoft Ya
 .profile-toggle i{display:block;width:19px;height:19px;border-radius:50%;background:#fff;box-shadow:0 1px 3px #1e33421c;transition:transform .16s}
 .profile-toggle.on{background:#1677f8}
 .profile-toggle.on i{transform:translateX(17px)}
+.profile-toggle[aria-busy="true"]{cursor:progress;opacity:.85}
+.profile-error{margin:0 0 10px;color:#c73b38;font-size:13px;line-height:1.55;overflow-wrap:anywhere}
+:root[data-theme="dark"] .profile-error{color:#ffa8a5}
 .profile-toggle:hover:not(:disabled){box-shadow:0 0 0 4px #1677f81c}
 @media(max-width:950px){.profile-toggle{width:39px;height:24px;min-width:39px;min-height:24px}.profile-toggle i{width:18px;height:18px}.profile-toggle.on i{transform:translateX(15px)}}
 @media(max-width:620px){.profile-toggle{width:36px;height:22px;min-width:36px;min-height:22px;padding:3px}.profile-toggle i{width:16px;height:16px}.profile-toggle.on i{transform:translateX(14px)}}

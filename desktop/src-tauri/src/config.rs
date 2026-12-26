@@ -107,7 +107,14 @@ pub fn to_toml(profile: &Value) -> String {
     let ipv6 = profile.get("disable_ipv6").and_then(Value::as_bool)
         .map(|disabled| !disabled).unwrap_or(flag(profile, "enable_ipv6", true));
     output.push(format!("enable_ipv6 = {ipv6}"));
-    if !field(profile, "dev_name").is_empty() { output.push(format!("dev_name = {}", quote(field(profile, "dev_name")))); }
+    if !field(profile, "dev_name").is_empty() {
+        output.push(format!("dev_name = {}", quote(field(profile, "dev_name"))));
+    } else if !instance.is_empty() && !flag(profile, "no_tun", false) {
+        // Bound the number of Windows adapter names/rules across restarts.
+        use sha2::{Digest, Sha256};
+        let id = format!("{:x}", Sha256::digest(instance.as_bytes()));
+        output.push(format!(r#"dev_name = "Kotier-{}""#, &id[..12]));
+    }
     if let Some(mtu) = profile.get("mtu").and_then(Value::as_i64).filter(|value| *value > 0) { output.push(format!("mtu = {mtu}")); }
     if flag(profile, "foreign_network_whitelist_enabled", false) {
         let whitelist = strings(profile, "foreign_network_whitelist").join(" ");

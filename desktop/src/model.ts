@@ -12,7 +12,11 @@ export type Profile = {
 }
 export type Favorite = { name: string; url: string; is_default?: boolean }
 export type PublicNode = { id: number; description: string; url: string; group: string; status?: number | null; ping?: number | null }
-export type Instance = { running?: boolean; error_msg?: string; my_node_info?: Record<string, unknown>; routes?: Record<string, unknown>[]; peers?: Record<string, unknown>[]; events?: string[] }
+export type Instance = {
+  running?: boolean; error_msg?: string | null; my_node_info?: Record<string, unknown>
+  routes?: Record<string, unknown>[]; peers?: Record<string, unknown>[]
+  tun_ready?: boolean; tun_rx_bytes?: number; core_heartbeat_age_ms?: number
+}
 export type Snapshot = {
   profiles: Profile[]
   favorites: Favorite[]

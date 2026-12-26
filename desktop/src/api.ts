@@ -13,10 +13,12 @@ function preview(): Snapshot {
 function savePreview(data: Snapshot): Snapshot { localStorage.setItem(key, JSON.stringify(data)); return structuredClone(data) }
 const unsupported = () => { throw new Error('浏览器预览用于调整界面；请在 Tauri 开发窗口运行真实组网。') }
 
+export async function windowReady(): Promise<void> { if (isDesktop) await invoke('window_ready') }
+export async function localProfiles(): Promise<Profile[]> { return isDesktop ? invoke<Profile[]>('local_profiles') : preview().profiles }
 export async function snapshot(): Promise<Snapshot> { return isDesktop ? invoke<Snapshot>('snapshot') : preview() }
-export async function probePeers(source: string, targets: string[]): Promise<boolean> {
-  if (!isDesktop) return false
-  return invoke<boolean>('probe_peers', { source, targets })
+export async function probePeers(source: string, targets: string[]): Promise<boolean | null> {
+  if (!isDesktop) return null
+  return invoke<boolean | null>('probe_peers', { source, targets })
 }
 export async function newProfile(): Promise<Profile> {
   if (isDesktop) return invoke<Profile>('new_profile')

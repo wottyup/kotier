@@ -3,11 +3,14 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <link rel="icon" type="image/png" href="/app-logo.png" />
+    <style>
+      .startup { display: grid; place-items: center; position: fixed; inset: 0; background: #f4f7fb; color: #536d8a; font: 14px 'Microsoft YaHei UI', sans-serif }
+      @media (prefers-color-scheme: dark) { .startup { background: #000; color: #e6edf7 } }
+    </style>
     <title>Kotier</title>
   </head>
   <body>
-    <div id="app"></div>
+    <div id="app"><div class="startup" role="status">正在打开 Kotier…</div></div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

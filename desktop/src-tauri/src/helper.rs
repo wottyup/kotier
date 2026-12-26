@@ -12,6 +12,7 @@ pub struct RemoteEngine {
 
 pub struct AbortHandle {
     watchdog: TcpStream,
+    command: TcpStream,
     process: OwnedHandle,
     job: Option<OwnedHandle>,
 }
@@ -54,6 +55,9 @@ fn terminate_process(process: &OwnedHandle) -> Result<(), String> {
 
 impl AbortHandle {
     pub fn signal_abort(&self) -> Result<(), String> {
+        // Wake a status reader holding the command mutex even if the helper
+        // is stuck inside Windows or FFI and cannot close its socket itself.
+        let _ = self.command.shutdown(std::net::Shutdown::Both);
         let mut signal = &self.watchdog;
         let _ = signal.write_all(&[1]);
         let _ = self.watchdog.shutdown(std::net::Shutdown::Both);
@@ -72,7 +76,7 @@ impl AbortHandle {
         // Windows may report the exit code before signaling a process whose
         // suspended threads are finishing termination. Do not retry termination
         // on that already-exited process and turn a successful stop into error 5.
-        if self.has_exited() || unsafe { WaitForSingleObject(self.process.as_raw_handle(), 3000) } == WAIT_OBJECT_0 || self.has_exited() {
+        if self.has_exited() || unsafe { WaitForSingleObject(self.process.as_raw_handle(), 400) } == WAIT_OBJECT_0 || self.has_exited() {
             return Ok(());
         }
         terminate_process(&self.process)
@@ -114,11 +118,14 @@ impl RemoteEngine {
 
     pub fn request(&mut self, command: &str, value: Option<&str>) -> Result<Value, String> {
         if self.poisoned { return Err("管理员后台状态通道已超时，请关闭旧网络后重试".into()); }
-        let request = serde_json::to_vec(&json!({"command": command, "value": value})).map_err(|error| error.to_string())?;
+        let mut request = serde_json::to_vec(&json!({"command": command, "value": value})).map_err(|error| error.to_string())?;
+        request.push(b'\n');
         if request.len() > MAX_REQUEST_BYTES { return Err("网络配置过大".into()); }
+        // The first start can include Windows loading and inspecting the DLL.
+        // Keep that allowance separate from status and shutdown timeouts.
+        let timeout = match command { "start" => 7, "collect" => 4, _ => 3 };
+        self.reader.get_ref().set_read_timeout(Some(Duration::from_secs(timeout))).map_err(|error| error.to_string())?;
         self.writer.write_all(&request).map_err(|error| { self.poisoned = true; error.to_string() })?;
-        self.writer.write_all(b"\n").map_err(|error| { self.poisoned = true; error.to_string() })?;
-        self.writer.flush().map_err(|error| { self.poisoned = true; error.to_string() })?;
         let mut line = String::new();
         if self.reader.read_line(&mut line).map_err(|error| { self.poisoned = true; format!("管理员后台无响应：{error}") })? == 0 {
             self.poisoned = true;
@@ -178,7 +185,8 @@ pub fn launch(require_admin: bool) -> Result<RemoteEngine, String> {
             unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.handle().as_raw_handle()) } == 0 { return Err(std::io::Error::last_os_error().to_string()); }
         Some(job)
     } else { None };
-    let deadline = Instant::now() + Duration::from_secs(90);
+    // ShellExecuteExW already waited for the interactive consent dialog.
+    let deadline = Instant::now() + Duration::from_secs(10);
     let mut command_stream = None;
     let mut watchdog_stream = None;
     let mut command_at = None;
@@ -192,8 +200,9 @@ pub fn launch(require_admin: bool) -> Result<RemoteEngine, String> {
                 // On Windows an accepted socket can inherit the listener's
                 // nonblocking mode. Handshake and requests need blocking I/O.
                 stream.set_nonblocking(false).map_err(|error| error.to_string())?;
-                stream.set_read_timeout(Some(Duration::from_secs(12))).map_err(|error| error.to_string())?;
-                stream.set_write_timeout(Some(Duration::from_secs(12))).map_err(|error| error.to_string())?;
+                stream.set_nodelay(true).map_err(|error| error.to_string())?;
+                stream.set_read_timeout(Some(Duration::from_secs(3))).map_err(|error| error.to_string())?;
+                stream.set_write_timeout(Some(Duration::from_secs(2))).map_err(|error| error.to_string())?;
                 let mut reader = BufReader::new(stream.try_clone().map_err(|error| error.to_string())?);
                 let mut greeting = String::new();
                 reader.read_line(&mut greeting).map_err(|error| error.to_string())?;
@@ -212,7 +221,8 @@ pub fn launch(require_admin: bool) -> Result<RemoteEngine, String> {
             let watchdog = watchdog_stream.take().unwrap();
             watchdog.set_write_timeout(Some(Duration::from_secs(2))).map_err(|error| error.to_string())?;
             let reader = BufReader::new(stream.try_clone().map_err(|error| error.to_string())?);
-            let abort_handle = Arc::new(AbortHandle { watchdog, process: process.take(), job });
+            let command = stream.try_clone().map_err(|error| error.to_string())?;
+            let abort_handle = Arc::new(AbortHandle { watchdog, command, process: process.take(), job });
             return Ok(RemoteEngine { reader, writer: stream, abort_handle, poisoned: false, elevated: elevated || require_admin });
         }
         if command_at.is_some_and(|started| started.elapsed() > Duration::from_secs(12)) {
@@ -221,7 +231,7 @@ pub fn launch(require_admin: bool) -> Result<RemoteEngine, String> {
         if Instant::now() >= deadline {
             return Err("管理员后台启动超时".into());
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -230,6 +240,7 @@ pub fn run(argument: &str) -> Result<(), String> {
     if uuid::Uuid::parse_str(token).is_err() { return Err("管理员后台令牌无效".into()); }
     let port: u16 = port.parse().map_err(|_| "管理员后台端口无效")?;
     let mut writer = TcpStream::connect(("127.0.0.1", port)).map_err(|error| error.to_string())?;
+    writer.set_nodelay(true).map_err(|error| error.to_string())?;
     writer.write_all(format!("{token}:command\n").as_bytes()).map_err(|error| error.to_string())?;
     writer.flush().map_err(|error| error.to_string())?;
     let mut reader = BufReader::new(writer.try_clone().map_err(|error| error.to_string())?);
@@ -277,9 +288,11 @@ pub fn run(argument: &str) -> Result<(), String> {
             }
         })();
         let response = match result { Ok(value) => json!({"result": value}), Err(error) => json!({"error": error}) };
-        serde_json::to_writer(&mut writer, &response).map_err(|error| error.to_string())?;
-        writer.write_all(b"\n").map_err(|error| error.to_string())?;
-        writer.flush().map_err(|error| error.to_string())?;
+        // Writing each JSON token to a TCP socket separately used to block
+        // control commands behind thousands of tiny writes for every poll.
+        let mut frame = serde_json::to_vec(&response).map_err(|error| error.to_string())?;
+        frame.push(b'\n');
+        writer.write_all(&frame).map_err(|error| error.to_string())?;
     }
     Ok(())
 }

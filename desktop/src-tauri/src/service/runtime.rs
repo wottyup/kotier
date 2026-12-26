@@ -3,10 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 #[cfg(not(test))]
 use std::io::Write;
-use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
 use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, mpsc, MutexGuard, TryLockError};
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_service::{define_windows_service, service::{ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType}, service_control_handler::{self, ServiceControlHandlerResult}, service_dispatcher};
 
 define_windows_service!(service_main_ffi, service_main);
@@ -71,7 +68,8 @@ fn serve(handle: &windows_service::service_control_handler::ServiceStatusHandle,
     let mut next_retry = Instant::now() + Duration::from_secs(15);
     loop {
         match shutdown.try_recv() { Ok(_) | Err(mpsc::TryRecvError::Disconnected) => break, Err(mpsc::TryRecvError::Empty) => {} }
-        if pipe::connected(&listener)? {
+        let accepted = pipe::connected(&listener)?;
+        if accepted {
             let client = listener;
             listener = pipe::listener(&config.owner, false)?;
             if clients.load(Ordering::Relaxed) < 14 {
@@ -91,8 +89,9 @@ fn serve(handle: &windows_service::service_control_handler::ServiceStatusHandle,
                 let network_revision = recovery.network_revision.load(Ordering::SeqCst);
                 // Keep status collection and active probes outside the network-change lock so
                 // a user can always stop the network while a peer is slow or unavailable.
-                let runtime = recovery.engine.collect().unwrap_or_default();
                 let config = match recovery.config.lock() { Ok(config) => config.clone(), Err(_) => return };
+                if config.desired.is_empty() || recovery.network_stopped.load(Ordering::SeqCst) { return; }
+                let runtime = recovery.engine.collect().unwrap_or_default();
                 let mut peer_health = HashMap::new();
                 for name in &config.desired {
                     let Some(profile) = config.profiles.iter().find(|profile| crate::config::field(profile, "instance_name") == name) else { continue; };
@@ -100,14 +99,16 @@ fn serve(handle: &windows_service::service_control_handler::ServiceStatusHandle,
                     if let Some(info) = runtime.get(name) {
                         let previous_rx = recovery.last_peer_rx.lock().ok().and_then(|state| state.get(name).cloned());
                         let (healthy, current_rx) = probe_data_plane(info, previous_rx.as_ref());
-                        if let Ok(mut state) = recovery.last_peer_rx.lock() { state.insert(name.clone(), current_rx); }
+                        if let Ok(mut state) = recovery.last_peer_rx.lock() {
+                            if recovery.network_revision.load(Ordering::SeqCst) != network_revision { return; }
+                            state.insert(name.clone(), current_rx);
+                        }
                         if let Some(healthy) = healthy {
                             peer_health.insert(name.clone(), healthy);
                         }
                     }
                 }
                 if recovery.network_revision.load(Ordering::SeqCst) != network_revision { return; }
-                if config.desired.is_empty() { return; }
                 if let Ok(_guard) = recovery.changes.try_lock() {
                     if recovery.network_revision.load(Ordering::SeqCst) == network_revision {
                         let _ = restore_with_runtime(&recovery, runtime, Some(&peer_health), Some(network_revision));
@@ -115,7 +116,8 @@ fn serve(handle: &windows_service::service_control_handler::ServiceStatusHandle,
                 }
             });
         }
-        std::thread::sleep(Duration::from_millis(50));
+        // Accept a queued control operation immediately after a snapshot.
+        if !accepted { std::thread::sleep(Duration::from_millis(25)); }
     }
     stopping.store(true, Ordering::Relaxed);
     report(handle, ServiceState::StopPending, false)?;
@@ -129,7 +131,7 @@ fn serve(handle: &windows_service::service_control_handler::ServiceStatusHandle,
         }
         let _ = done.send(());
     });
-    let _ = completed.recv_timeout(Duration::from_secs(16));
+    let _ = completed.recv_timeout(Duration::from_secs(4));
     // This path must never wait for status/FFI locks before ending the owned core.
     host.engine.shutdown_remote()?;
     Ok(())
@@ -157,23 +159,34 @@ fn restore_with_runtime(host: &Host, runtime: serde_json::Map<String, Value>, pe
             let core_healthy = runtime.get(name).is_some_and(|info| info.get("running").and_then(Value::as_bool) == Some(true) && info.get("error_msg").and_then(Value::as_str).is_none_or(str::is_empty));
             let data_plane_healthy = peer_health.and_then(|health| health.get(name)).copied();
             let heartbeat_stalled = runtime.get(name).and_then(|info| info.get("core_heartbeat_age_ms")).and_then(Value::as_u64).is_some_and(|age| age > 15_000);
+            let adapter_missing = data_plane_healthy == Some(false) && runtime.get(name).is_some_and(|info| info["tun_ready"] == false);
             let healthy = core_healthy && !heartbeat_stalled && data_plane_healthy.unwrap_or(true);
             if healthy {
                 if unhealthy.remove(name).is_some() { recovery_log(&format!("network instance {name}: connectivity restored")); }
-                recovery_attempts.remove(name);
+                if recovery_attempts.get(name).is_some_and(|attempt| attempt.elapsed() >= Duration::from_secs(90)) {
+                    recovery_attempts.remove(name);
+                }
                 continue;
             }
             // Require a sustained failure; do not restart for a single lost ping.
             let since = unhealthy.entry(name.clone()).or_insert_with(Instant::now);
             // A stalled runtime heartbeat is independent of peer availability or
             // ICMP filtering. It already proves that the core stopped scheduling.
-            let failure_grace = Duration::from_secs(if heartbeat_stalled { 15 } else { 60 });
+            let failure_grace = Duration::from_secs(if heartbeat_stalled || adapter_missing { 15 } else { 60 });
             if since.elapsed() < failure_grace { continue; }
             if peer_health.is_some() && recovery_attempts.get(name).is_some_and(|attempt| attempt.elapsed() < Duration::from_secs(90)) { continue; }
-            if peer_health.is_some() { recovery_attempts.insert(name.clone(), Instant::now()); }
+            if peer_health.is_some() {
+                // The restart affects the whole helper. A second profile must
+                // not immediately restart the same helper again.
+                for desired in &config.desired { recovery_attempts.insert(desired.clone(), Instant::now()); }
+            }
             drop(recovery_attempts);
             drop(unhealthy);
-            recovery_log(&format!("network instance {name}: {}; restarting EasyTier", if heartbeat_stalled { "network runtime heartbeat stopped" } else { "sustained core or data-plane failure" }));
+            let reason = if heartbeat_stalled { "network runtime heartbeat stopped" }
+                else if adapter_missing { "Windows adapter or address unavailable" }
+                else if !core_healthy { "core not running or not responding" }
+                else { "routed tunnel receive counters stalled and peers did not respond" };
+            recovery_log(&format!("network instance {name}: {reason}; restarting EasyTier"));
             let result = restart_service_core(host, &config, expected_revision);
             match &result {
                 Ok(()) => recovery_log(&format!("network instance {name}: restart completed; waiting for peers to reconnect")),
@@ -185,10 +198,11 @@ fn restore_with_runtime(host: &Host, runtime: serde_json::Map<String, Value>, pe
         if expected_revision.is_some_and(|revision| host.network_revision.load(Ordering::SeqCst) != revision) { return Ok(()); }
         if let Some(profile) = config.profiles.iter().find(|profile| crate::config::field(profile, "instance_name") == name) {
             if peer_health.is_some() && recovery_attempts.get(name).is_some_and(|attempt| attempt.elapsed() < Duration::from_secs(90)) { continue; }
-            unhealthy.insert(name.clone(), Instant::now());
-            recovery_attempts.insert(name.clone(), Instant::now());
+            unhealthy.remove(name);
+            if peer_health.is_some() { recovery_attempts.insert(name.clone(), Instant::now()); }
             recovery_log(&format!("network instance {name}: starting saved configuration"));
             if let Err(error) = host.engine.start(&crate::config::to_toml(profile)) {
+                recovery_attempts.insert(name.clone(), Instant::now());
                 recovery_log(&format!("network instance {name}: saved configuration start failed: {error}"));
                 failures.push(error);
             }
@@ -229,55 +243,38 @@ fn restart_service_core(host: &Host, config: &ServiceConfig, expected_revision: 
 }
 
 fn probe_data_plane(info: &Value, previous_rx: Option<&HashMap<u64, u128>>) -> (Option<bool>, HashMap<u64, u128>) {
-    if info.get("running").and_then(Value::as_bool) != Some(true) || info.get("error_msg").and_then(Value::as_str).is_some_and(|message| !message.is_empty()) { return (Some(false), HashMap::new()); }
-    let Some(local) = info.get("my_node_info").and_then(|node| node.get("virtual_ipv4")).and_then(|ip| ip.get("address")).and_then(|address| address.get("addr")).and_then(Value::as_u64) else { return (None, HashMap::new()); };
-    let Ok(local) = u32::try_from(local) else { return (None, HashMap::new()); };
+    if info["tun_ready"] == false { return (Some(false), HashMap::new()); }
+    let Some(local) = info.pointer("/my_node_info/virtual_ipv4/address/addr").and_then(Value::as_u64)
+        .and_then(|addr| u32::try_from(addr).ok()) else { return (None, HashMap::new()); };
     let source = Ipv4Addr::from(local);
-    let Some(routes) = info.get("routes").and_then(Value::as_array) else { return (None, HashMap::new()); };
-    if routes.is_empty() { return (Some(false), HashMap::new()); }
-    let mut connected_peers = HashSet::new();
-    for peer in info.get("peers").and_then(Value::as_array).into_iter().flatten() {
-        let Some(peer_id) = peer.get("peer_id").and_then(Value::as_u64) else { continue; };
-        let connected = peer.get("conns").and_then(Value::as_array).into_iter().flatten()
-            .any(|connection| connection.get("is_closed").and_then(Value::as_bool) != Some(true));
-        if connected { connected_peers.insert(peer_id); }
-    }
     let mut targets = Vec::new();
-    let mut seen = HashSet::new();
-    let mut has_routed_peer = false;
-    for route in routes {
-        if route.get("feature_flag").and_then(|flags| flags.get("is_public_server")).and_then(Value::as_bool).unwrap_or(false) { continue; }
-        let Some(raw_ip) = route.get("ipv4_addr").and_then(|address| address.get("address")).and_then(|address| address.get("addr")).and_then(Value::as_u64) else { continue; };
-        let Ok(raw_ip) = u32::try_from(raw_ip) else { continue; };
-        let target = Ipv4Addr::from(raw_ip);
-        if target.is_unspecified() || target == source || !seen.insert(target) { continue; }
-        let next_hop = route.get("next_hop_peer_id").and_then(Value::as_u64)
-            .or_else(|| route.get("next_hop_peer_id").and_then(Value::as_str).and_then(|value| value.parse().ok()))
-            .or_else(|| route.get("peer_id").and_then(Value::as_u64));
-        let Some(next_hop) = next_hop else { continue; };
-        has_routed_peer = true;
-        if !connected_peers.contains(&next_hop) { continue; }
-        targets.push((target, next_hop));
-        if targets.len() == 3 { break; }
+    let mut routed = HashSet::new();
+    for route in info["routes"].as_array().into_iter().flatten() {
+        if route.pointer("/feature_flag/is_public_server").and_then(Value::as_bool) == Some(true) { continue; }
+        let Some(target) = route.pointer("/ipv4_addr/address/addr").and_then(Value::as_u64)
+            .and_then(|addr| u32::try_from(addr).ok()).map(Ipv4Addr::from) else { continue; };
+        if target == source || target.is_unspecified() { continue; }
+        targets.push(target);
+        if let Some(hop) = route["next_hop_peer_id"].as_u64().filter(|hop| *hop != 0).or_else(|| route["peer_id"].as_u64()) {
+            routed.insert(hop);
+        }
     }
-    if targets.is_empty() { return (has_routed_peer.then_some(false), HashMap::new()); }
-    let next_hops: HashSet<u64> = targets.iter().map(|(_, next_hop)| *next_hop).collect();
-    let current_rx = peer_rx_total(info, &next_hops);
-    for (target, _) in &targets {
-        let source_text = source.to_string();
-        let target_text = target.to_string();
-        if Command::new("ping.exe").args(["-n", "1", "-w", "1000", "-S", source_text.as_str(), target_text.as_str()])
-            .creation_flags(CREATE_NO_WINDOW).stdout(Stdio::null()).stderr(Stdio::null())
-            .status().is_ok_and(|status| status.success()) { return (Some(true), current_rx); }
+    // The network may legitimately have no other members. Let the connector
+    // retry its entry servers without destroying the local adapter in a loop.
+    if targets.is_empty() { return (None, HashMap::new()); }
+    let current = peer_rx_total(info, &routed);
+    if previous_rx.is_some_and(|previous| received_since(previous, &current)) {
+        return (Some(true), current);
     }
-    if current_rx.is_empty() { return (Some(false), current_rx); }
-    // EasyTier exchanges tunnel keepalives even when the remote OS filters ICMP.
-    // Receive counters may be idle for an interval (the keepalive backs off to
-    // 32 seconds); restore_with_runtime requires 60 seconds of consecutive failure.
-    // Do not classify frozen tunnels as unknown/healthy indefinitely.
-    let Some(previous_rx) = previous_rx else { return (None, current_rx); };
-    let healthy = received_since(previous_rx, &current_rx);
-    (Some(healthy), current_rx)
+    targets.sort_unstable();
+    targets.dedup();
+    let round = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() / 15;
+    let offset = (round as usize * 3) % targets.len();
+    targets.rotate_left(offset);
+    let result = crate::health::probe(source, &targets);
+    // Do not turn an unavailable probe or a single baseline sample into failure.
+    if result != Some(true) && (previous_rx.is_none() || current.is_empty()) { return (None, current); }
+    (result, current)
 }
 
 fn received_since(previous: &HashMap<u64, u128>, current: &HashMap<u64, u128>) -> bool {
@@ -432,9 +429,9 @@ fn action(host: &Arc<Host>, request: Value) -> Result<Value, String> {
             let name = crate::config::field(&value, "instance_name").to_owned();
             if name.is_empty() || crate::config::field(&value, "network_name").trim().is_empty() { return Err("网络配置不完整".into()); }
             host.network_revision.fetch_add(1, Ordering::SeqCst);
-            host.network_stopped.store(false, Ordering::SeqCst);
             host.engine.start(&crate::config::to_toml(&value))?;
-            host.unhealthy_since.lock().map_err(|_| "网络恢复状态不可用")?.insert(name.clone(), Instant::now());
+            host.network_stopped.store(false, Ordering::SeqCst);
+            host.unhealthy_since.lock().map_err(|_| "网络恢复状态不可用")?.remove(&name);
             host.last_peer_rx.lock().map_err(|_| "网络检测状态不可用")?.remove(&name);
             host.last_recovery_attempt.lock().map_err(|_| "网络恢复状态不可用")?.remove(&name);
             let mut config = host.config.lock().map_err(|_| "服务配置不可用")?;
@@ -468,22 +465,13 @@ fn action(host: &Arc<Host>, request: Value) -> Result<Value, String> {
             // Cancel any recovery pass that started while this stop was waiting for the change lock.
             host.network_stopped.store(true, Ordering::SeqCst);
             host.network_revision.fetch_add(1, Ordering::SeqCst);
-            let engine = Arc::clone(&host.engine);
-            let emergency = engine.remote_abort_handle()?;
-            let stop = crate::stop_engine(Arc::clone(&engine), name.into());
-            let result = tauri::async_runtime::block_on(async { tokio::time::timeout(Duration::from_secs(15), stop).await });
-            let all_stopped = match result {
-                Ok(Ok(all_stopped)) => all_stopped,
-                Ok(Err(error)) => { host.network_stopped.store(false, Ordering::SeqCst); return Err(error); }
-                Err(_) => if let Some(handle) = emergency {
-                    handle.abort()?;
-                    engine.clear_stopped_remote(&handle)?;
-                    true
-                } else {
-                    host.network_stopped.store(false, Ordering::SeqCst);
-                    return Err("网络后台启动尚未完成，请稍后重试关闭".into());
-                },
+            let started = Instant::now();
+            let stop = crate::stop_engine(Arc::clone(&host.engine), name.into());
+            let all_stopped = match tauri::async_runtime::block_on(stop) {
+                Ok(all_stopped) => all_stopped,
+                Err(error) => { host.network_stopped.store(false, Ordering::SeqCst); return Err(error); }
             };
+            recovery_log(&format!("manual stop completed in {} ms, helper exited={all_stopped}", started.elapsed().as_millis()));
             let mut config = host.config.lock().map_err(|_| "服务配置不可用")?;
             if all_stopped { config.desired.clear(); } else { config.desired.retain(|item| item != name); }
             host.network_stopped.store(config.desired.is_empty(), Ordering::SeqCst);

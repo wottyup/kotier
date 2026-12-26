@@ -21,11 +21,276 @@ index e9b65be..3e259c9 100644
  fn set_error_msg(msg: &str) {
      let bytes = msg.as_bytes();
      let mut msg_buf = ERROR_MSG.lock().unwrap();
+diff --git a/easytier/src/arch/windows.rs b/easytier/src/arch/windows.rs
+index 154c6b0..29b10e8 100644
+--- a/easytier/src/arch/windows.rs
++++ b/easytier/src/arch/windows.rs
+@@ -221,7 +221,9 @@ pub fn do_add_self_to_firewall_allowlist(inbound: bool) -> anyhow::Result<()> {
+ 
+         // Get rule collection and add new rule
+         let rules = policy.Rules()?;
+-        rules.Remove(&name)?; // Remove existing rule with same name first
++        // The application rule survives adapter lifetimes. Respect an
++        // existing policy instead of rewriting it on every reconnect.
++        if rules.Item(&name).is_ok() { return Ok(()); }
+         rules.Add(&rule)?;
+     }
+ 
+@@ -252,20 +254,7 @@ pub fn add_interface_to_firewall_allowlist(interface_name: &str) -> anyhow::Resu
+         interface_name
+     );
+ 
+-    // Create rules for each protocol type
+-    add_protocol_firewall_rules(&policy, interface_name, "TCP", Some(6))?; // TCP protocol number 6
+-    tracing::debug!("Added TCP firewall rules for interface: {}", interface_name);
+-
+-    add_protocol_firewall_rules(&policy, interface_name, "UDP", Some(17))?; // UDP protocol number 17
+-    tracing::debug!("Added UDP firewall rules for interface: {}", interface_name);
+-
+-    add_protocol_firewall_rules(&policy, interface_name, "ICMP", Some(1))?; // ICMP protocol number 1
+-    tracing::debug!(
+-        "Added ICMP firewall rules for interface: {}",
+-        interface_name
+-    );
+-
+-    // Add fallback rules for all protocols
++    // The existing interface-scoped ALL pair already covers TCP/UDP/ICMP.
+     add_protocol_firewall_rules(&policy, interface_name, "ALL", None)?;
+     tracing::debug!(
+         "Added fallback all-protocols rules for interface: {}",
+@@ -384,16 +373,10 @@ pub fn remove_interface_firewall_rules(interface_name: &str) -> anyhow::Result<(
+ 
+     let rules = unsafe { policy.Rules()? };
+ 
+-    for protocol_name in ["TCP", "UDP", "ICMP", "ALL"] {
+-        for direction in ["Inbound", "Outbound"] {
+-            let rule_name = format!(
+-                "EasyTier {} - {} Protocol ({})",
+-                interface_name, protocol_name, direction
+-            );
+-            let name_bstr = BSTR::from(&rule_name);
+-            unsafe {
+-                let _ = rules.Remove(&name_bstr); // Ignore errors, rule might not exist
+-            }
++    for direction in ["Inbound", "Outbound"] {
++        let name = BSTR::from(format!("EasyTier {interface_name} - ALL Protocol ({direction})"));
++        unsafe {
++            let _ = rules.Remove(&name);
+         }
+     }
+ 
+diff --git a/easytier/src/common/ifcfg/windows.rs b/easytier/src/common/ifcfg/windows.rs
+index db3ca51..cf54505 100644
+--- a/easytier/src/common/ifcfg/windows.rs
++++ b/easytier/src/common/ifcfg/windows.rs
+@@ -51,6 +51,16 @@ fn format_win_error(error: u32) -> String {
+ 
+ impl WindowsIfConfiger {
+     pub fn get_interface_index(name: &str) -> Option<u32> {
++        // A newly created adapter has no IP yet. Address enumeration can
++        // omit it until after the very address assignment we are waiting for.
++        use winapi::shared::netioapi::{ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex};
++        let alias: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
++        let mut luid = winapi::shared::ifdef::NET_LUID_LH { Value: 0 };
++        let mut index = 0;
++        if unsafe { ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut luid) == 0
++            && ConvertInterfaceLuidToIndex(&luid, &mut index) == 0 } {
++            return Some(index);
++        }
+         crate::arch::windows::find_interface_index(name).ok()
+     }
+ 
+@@ -120,6 +130,10 @@ impl WindowsIfConfiger {
+             };
+ 
+             if GetIfEntry(&mut if_row) == NO_ERROR.0 {
++                // GetIfEntry overwrites the requested state with the old one.
++                let requested = if up { 1 } else { 2 };
++                if if_row.dwAdminStatus == requested { return Ok(()); }
++                if_row.dwAdminStatus = requested;
+                 if SetIfEntry(&if_row) == NO_ERROR.0 {
+                     Ok(())
+                 } else {
+diff --git a/easytier/src/connector/manual.rs b/easytier/src/connector/manual.rs
+index 8e9fd90..d4c0c94 100644
+--- a/easytier/src/connector/manual.rs
++++ b/easytier/src/connector/manual.rs
+@@ -42,6 +42,7 @@ struct ReconnResult {
+ }
+ 
+ struct ConnectorManagerData {
++    connector_added: tokio::sync::Notify,
+     connectors: ConnectorMap,
+     reconnecting: DashSet<url::Url>,
+     peer_manager: Weak<PeerManager>,
+@@ -66,6 +67,7 @@ impl ManualConnectorManager {
+         let mut ret = Self {
+             global_ctx: global_ctx.clone(),
+             data: Arc::new(ConnectorManagerData {
++                connector_added: tokio::sync::Notify::new(),
+                 connectors,
+                 reconnecting: DashSet::new(),
+                 peer_manager: Arc::downgrade(&peer_manager),
+@@ -92,7 +94,9 @@ impl ManualConnectorManager {
+     }
+ 
+     pub async fn add_connector_by_url(&self, url: url::Url) -> Result<(), Error> {
+-        self.data.connectors.insert(url);
++        if self.data.connectors.insert(url) {
++            self.data.connector_added.notify_one();
++        }
+         Ok(())
+     }
+ 
+@@ -169,7 +173,12 @@ impl ManualConnectorManager {
+ 
+         loop {
+             tokio::select! {
+-                _ = reconn_interval.tick() => {
++                _ = async {
++                    tokio::select! {
++                        _ = reconn_interval.tick() => (),
++                        _ = data.connector_added.notified() => (),
++                    }
++                } => {
+                     let dead_urls = Self::collect_dead_conns(data.clone()).await;
+                     if dead_urls.is_empty() {
+                         continue;
+@@ -177,9 +186,8 @@ impl ManualConnectorManager {
+                     for dead_url in dead_urls {
+                         let data_clone = data.clone();
+                         let sender = reconn_result_send.clone();
+-                        data.connectors.remove(&dead_url).unwrap();
+-                        let insert_succ = data.reconnecting.insert(dead_url.clone());
+-                        assert!(insert_succ);
++                        if data.connectors.remove(&dead_url).is_none()
++                            || !data.reconnecting.insert(dead_url.clone()) { continue; }
+ 
+                         tasks.lock().unwrap().spawn(async move {
+                             let reconn_ret = Self::conn_reconnect(data_clone.clone(), dead_url.clone() ).await;
+diff --git a/easytier/src/instance/instance.rs b/easytier/src/instance/instance.rs
+index 0f00908..9e23bfc 100644
+--- a/easytier/src/instance/instance.rs
++++ b/easytier/src/instance/instance.rs
+@@ -919,6 +919,8 @@ impl Instance {
+                                 "add ip failed"
+                             );
+                             global_ctx_c.set_ipv4(None);
++                            current_dhcp_ip = None;
++                            next_sleep_time = 1;
+                             continue;
+                         }
+                         #[cfg(feature = "magic-dns")]
+@@ -1017,6 +1019,9 @@ impl Instance {
+                         return;
+                     }
+                 }
++                // Release both halves of the failed TUN session before
++                // reopening its adapter, including the packet receiver lock.
++                Self::clear_nic_ctx(nic_ctx.clone(), peer_packet_receiver.clone()).await;
+             }
+         });
+     }
+diff --git a/easytier/src/instance/virtual_nic.rs b/easytier/src/instance/virtual_nic.rs
+index 1b422f6..66c7d12 100644
+--- a/easytier/src/instance/virtual_nic.rs
++++ b/easytier/src/instance/virtual_nic.rs
+@@ -536,11 +536,6 @@ impl VirtualNic {
+                 }
+             }
+ 
+-            match RegistryManager::reg_delete_obsoleted_items(&dev_name) {
+-                Ok(_) => tracing::trace!("delete successful!"),
+-                Err(e) => tracing::error!("An error occurred: {}", e),
+-            }
+-
+             if !dev_name.is_empty() {
+                 config.tun_name(&dev_name);
+             } else {
+@@ -990,14 +985,27 @@ impl NicCtx {
+         self.tasks.spawn(async move {
+             // unlock until coroutine finished
+             let mut channel = channel.lock().await;
++            let mut write_failures = 0;
+             while let Ok(packet) = recv_packet_from_chan(&mut channel).await {
+                 tracing::trace!(
+                     "[USER_PACKET] forward packet from peers to nic. packet: {:?}",
+                     packet
+                 );
+-                let ret = sink.send(packet).await;
+-                if ret.is_err() {
+-                    tracing::error!(?ret, "do_forward_tunnel_to_nic sink error");
++                // An errored writer retains its unsent buffer. Do not keep
++                // queuing traffic forever while peers still report healthy.
++                let sent = tokio::time::timeout(
++                    std::time::Duration::from_secs(3),
++                    sink.send(packet),
++                ).await;
++                match sent {
++                    Ok(Ok(())) => write_failures = 0,
++                    Ok(Err(error)) => {
++                        tracing::warn!(?error, "virtual NIC write failed");
++                        write_failures += 1;
++                        if write_failures >= 4 { break; }
++                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
++                    }
++                    Err(_) => break,
+                 }
+             }
+             close_notifier.notify_one();
 diff --git a/easytier/src/instance_manager.rs b/easytier/src/instance_manager.rs
-index 2ea4007..766b73e 100644
+index 2ea4007..258a9ef 100644
 --- a/easytier/src/instance_manager.rs
 +++ b/easytier/src/instance_manager.rs
-@@ -198,6 +198,10 @@ impl NetworkInstanceManager {
+@@ -149,9 +149,31 @@ impl NetworkInstanceManager {
+     ) -> Result<BTreeMap<uuid::Uuid, NetworkInstanceRunningInfo>, anyhow::Error> {
+         let mut ret = BTreeMap::new();
+         for instance in self.instance_map.iter() {
+-            if let Ok(info) = instance.get_running_info().await {
+-                ret.insert(*instance.key(), info);
+-            }
++            // The launcher registers the instance before the NIC and its RPC
++            // service exist. Preserve asynchronous startup errors in that gap.
++            let starting = instance.get_api_service().is_none();
++            let info = match tokio::time::timeout(
++                std::time::Duration::from_millis(1500),
++                instance.get_running_info(),
++            )
++            .await
++            {
++                Ok(Ok(info)) => info,
++                other => NetworkInstanceRunningInfo {
++                    running: false,
++                    error_msg: instance.get_latest_error_msg().or_else(|| {
++                        if !instance.is_easytier_running() {
++                            Some("EasyTier 网络线程已退出".into())
++                        } else if other.is_err() || !starting {
++                            Some("EasyTier 网络状态暂时无法读取".into())
++                        } else {
++                            None
++                        }
++                    }),
++                    ..Default::default()
++                },
++            };
++            ret.insert(*instance.key(), info);
+         }
+         for v in self.instance_error_messages.iter() {
+             ret.insert(
+@@ -168,7 +190,11 @@ impl NetworkInstanceManager {
+     pub fn collect_network_infos_sync(
+         &self,
+     ) -> Result<BTreeMap<uuid::Uuid, NetworkInstanceRunningInfo>, anyhow::Error> {
+-        tokio::runtime::Runtime::new()?.block_on(self.collect_network_infos())
++        // FFI polls from a dedicated thread. Do not spawn a pool per snapshot.
++        tokio::runtime::Builder::new_current_thread()
++            .enable_all()
++            .build()?
++            .block_on(self.collect_network_infos())
+     }
+ 
+     pub async fn get_network_info(
+@@ -198,6 +224,10 @@ impl NetworkInstanceManager {
              .map(|instance| instance.value().get_inst_name())
      }
  
@@ -37,7 +302,7 @@ index 2ea4007..766b73e 100644
          self.instance_map
              .get(instance_id)
 diff --git a/easytier/src/launcher.rs b/easytier/src/launcher.rs
-index eff846e..216c892 100644
+index eff846e..92939c2 100644
 --- a/easytier/src/launcher.rs
 +++ b/easytier/src/launcher.rs
 @@ -41,6 +41,8 @@ pub struct Event {
@@ -58,7 +323,20 @@ index eff846e..216c892 100644
              event_subscriber: RwLock::new(tx),
              events: RwLock::new(VecDeque::new()),
              tun_fd: (sender, Mutex::new(Some(receiver))),
-@@ -217,8 +221,13 @@ impl EasyTierLauncher {
+@@ -158,7 +162,11 @@ impl EasyTierLauncher {
+         #[cfg(mobile)]
+         Self::run_routine_for_mobile(&instance, &data, &mut tasks).await;
+ 
+-        instance.run().await?;
++        // A stop during NIC setup must not wait for initialisation to finish.
++        tokio::select! {
++            result = instance.run() => result?,
++            _ = stop_signal.notified() => return Ok(()),
++        }
+ 
+         api_service
+             .write()
+@@ -217,8 +225,13 @@ impl EasyTierLauncher {
              let stop_notifier = Arc::new(tokio::sync::Notify::new());
  
              let stop_notifier_clone = stop_notifier.clone();
@@ -72,7 +350,7 @@ index eff846e..216c892 100644
                      tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                  }
                  stop_notifier_clone.notify_one();
-@@ -249,6 +258,11 @@ impl EasyTierLauncher {
+@@ -249,6 +262,11 @@ impl EasyTierLauncher {
              .load(std::sync::atomic::Ordering::Relaxed)
      }
  
@@ -84,7 +362,7 @@ index eff846e..216c892 100644
      pub fn get_events(&self) -> Vec<Event> {
          let events = self.data.events.read().unwrap();
          events.iter().cloned().collect()
-@@ -304,6 +318,10 @@ impl NetworkInstance {
+@@ -304,6 +322,10 @@ impl NetworkInstance {
          self.launcher.is_some() && self.launcher.as_ref().unwrap().running()
      }
  
