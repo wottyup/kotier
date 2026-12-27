@@ -723,9 +723,6 @@ async fn set_auto_reconnect(state: tauri::State<'_, AppState>, enabled: bool) ->
 }
 
 #[tauri::command]
-fn exit_app(app: tauri::AppHandle) { app.exit(0); }
-
-#[tauri::command]
 async fn set_service_mode(state: tauri::State<'_, AppState>, enabled: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -892,7 +889,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![window_ready, local_profiles, snapshot, probe_peers, new_profile, save_profile, delete_profile, import_profile,
             start_profile, stop_profile, save_favorites, start_one_click, stop_one_click,
             public_nodes, open_config_dir, open_project_site, open_project_repository, open_community_status,
-            check_desktop_update, download_desktop_update, install_desktop_update, set_autostart, set_auto_reconnect, set_service_mode, save_device_icons, exit_app])
+            check_desktop_update, download_desktop_update, install_desktop_update, set_autostart, set_auto_reconnect, set_service_mode, save_device_icons])
         .run(tauri::generate_context!())
         .expect("Kotier 启动失败");
 }

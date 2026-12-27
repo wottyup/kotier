@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, toRaw, watch } from 'vue'
 import {
   ArrowUpRight, Check, CircleAlert, Clipboard, Copy, Download, Ellipsis, FileDown, FileUp,
-  FolderOpen, Globe, Info, LogOut, Monitor, Moon, Network, Pencil, Pin, Plus, Power, Radio,
+  FolderOpen, Globe, Info, Monitor, Moon, Network, Pencil, Pin, Plus, Power, Radio,
   RefreshCw, RotateCcw, Server, Share2, Star, Sun, Trash2, Users, Wifi, X,
 } from '@lucide/vue'
 import DeviceList from './components/DeviceList.vue'
@@ -761,11 +761,6 @@ async function toggleServiceMode() {
 async function startService() {
   await perform('启动网络服务', () => api.setServiceMode(true))
 }
-async function exitApp() {
-  if (busy.value) return
-  try { await api.exitApp() }
-  catch (error) { notify(errorText(error), true) }
-}
 async function checkForUpdates() {
   if (updateChecking.value) return
   updateChecking.value = true
@@ -813,10 +808,6 @@ async function openCommunityStatus() {
         <span class="nav-icon" :style="{ maskImage: 'url(' + pages.find(entry => entry.id === item.id)?.icon + ')' }"></span>
       </template>
       <template #foot>
-        <button class="rail-action" @click="toggleTheme">
-          <component :is="darkMode ? Sun : Moon" :size="17" />{{ darkMode ? '浅色模式' : '深色模式' }}
-        </button>
-        <button class="rail-action" :disabled="!!busy || !api.isDesktop" @click="exitApp"><LogOut :size="17" />退出程序</button>
         <div class="rail-version">v{{ appVersion }}</div>
       </template>
       <input ref="importInput" hidden type="file" accept=".json,.toml" @change="importFile" />
