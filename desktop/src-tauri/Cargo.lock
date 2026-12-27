@@ -1775,7 +1775,7 @@ dependencies = [
 
 [[package]]
 name = "kotier-desktop-web"
-version = "0.7.0-beta.2"
+version = "0.7.0-beta.3"
 dependencies = [
  "libloading",
  "rand",
