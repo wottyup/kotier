@@ -661,69 +661,65 @@ Section Install
     !insertmacro NSIS_HOOK_PREINSTALL
   !endif
 
-  !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
-
-  ; Copy main executable
-  File "${MAINBINARYSRCPATH}"
-
-  ; Copy resources
+  ; The running installation is never an extraction target. Use a private
+  ; directory (also for the uninstaller), with a clean executable search path.
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR\payload"
+  File "/oname=${MAINBINARYNAME}.exe" "${MAINBINARYSRCPATH}"
   {{#each resources_dirs}}
-    CreateDirectory "$INSTDIR\\{{this}}"
+    CreateDirectory "$PLUGINSDIR\payload\\{{this}}"
   {{/each}}
   {{#each resources}}
     File /a "/oname={{this.[1]}}" "{{no-escape @key}}"
   {{/each}}
+  WriteUninstaller "$PLUGINSDIR\payload\uninstall.exe"
 
-  ; Update the driver in place when Windows allows it. If the installed driver
-  ; is in use, keep it and continue without scheduling a reboot replacement.
-  IfFileExists "$INSTDIR\WinDivert64.sys" driver_replace_existing driver_install_new
-
-  driver_replace_existing:
-  ; Remove a leftover backup only while the active driver is still present.
-  Delete "$INSTDIR\WinDivert64.sys.old"
+  install_payload:
+  DetailPrint "正在关闭旧版 Kotier 并更新程序文件…"
+  Delete "$PLUGINSDIR\payload\kotier-install-error.txt"
+  StrCpy $0 1
   ClearErrors
-  Rename "$INSTDIR\WinDivert64.sys" "$INSTDIR\WinDivert64.sys.old"
-  IfErrors driver_keep_existing driver_install_staged
-
-  driver_install_staged:
+  ExecWait '"$PLUGINSDIR\payload\${MAINBINARYNAME}.exe" --install-kotier "$INSTDIR"' $0
+  IfErrors payload_failed
+  StrCmp $0 0 payload_done
+  ; An older GUI started as administrator may need consent to exit. Elevate
+  ; only the close operation, never the per-user installer or its file copy.
+  StrCmp $0 5 0 payload_failed
+  IfSilent payload_failed
   ClearErrors
-  Rename "$INSTDIR\WinDivert64.sys.new" "$INSTDIR\WinDivert64.sys"
-  IfErrors driver_restore_existing driver_replacement_complete
-
-  driver_restore_existing:
+  ExecShellWait "runas" "$PLUGINSDIR\payload\${MAINBINARYNAME}.exe" '--close-kotier "$INSTDIR"' SW_HIDE
+  IfErrors payload_failed
+  Delete "$PLUGINSDIR\payload\kotier-install-error.txt"
+  StrCpy $0 1
   ClearErrors
-  Rename "$INSTDIR\WinDivert64.sys.old" "$INSTDIR\WinDivert64.sys"
-  IfErrors driver_restore_failed driver_install_failed
+  ExecWait '"$PLUGINSDIR\payload\${MAINBINARYNAME}.exe" --install-kotier "$INSTDIR"' $0
+  IfErrors payload_failed
+  StrCmp $0 0 payload_done
 
-  driver_restore_failed:
-  MessageBox MB_ICONSTOP|MB_OK "WinDivert 驱动更新失败，且无法恢复原驱动。请检查安装目录中的 WinDivert64.sys.old。"
-  Abort
-
-  driver_install_failed:
-  MessageBox MB_ICONSTOP|MB_OK "无法安装 WinDivert 驱动。请检查安装目录权限后重试。"
-  Abort
-
-  driver_replacement_complete:
-  Delete "$INSTDIR\WinDivert64.sys.old"
-  Goto driver_update_done
-
-  driver_keep_existing:
-  ; A loaded driver may be locked by Windows. Preserve the working copy.
-  Delete "$INSTDIR\WinDivert64.sys.new"
-  Goto driver_update_done
-
-  driver_install_new:
+  payload_failed:
+  StrCpy $1 "无法更新 Kotier，请检查安装目录权限和文件占用。"
   ClearErrors
-  Rename "$INSTDIR\WinDivert64.sys.new" "$INSTDIR\WinDivert64.sys"
-  IfErrors driver_install_failed driver_update_done
+  FileOpen $2 "$PLUGINSDIR\payload\kotier-install-error.txt" r
+  IfErrors payload_report
+  FileReadUTF16LE $2 $1
+  FileClose $2
+  payload_report:
+  DetailPrint "$1"
+  IfSilent payload_abort
+  MessageBox MB_ICONEXCLAMATION|MB_RETRYCANCEL "$1$\r$\n$\r$\n关闭冲突的程序后可以重试，无需卸载 Kotier。" IDRETRY install_payload
+  payload_abort:
+  SetErrorLevel 1
+  Abort "$1"
 
-  driver_update_done:
-
-  ; Preserve the service configuration and update its independent host/core too.
-  ; The command is a no-op if service mode has never been enabled.
+  payload_done:
+  SetOutPath "$INSTDIR"
+  ; The service uses an independent host. Only now can the new client
+  ; perform its normal service update, preserving the user's configuration.
+  ClearErrors
   ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --service-update' $0
+  ${IfThen} ${Errors} ${|} StrCpy $0 1 ${|}
   ${If} $0 <> 0
-    MessageBox MB_ICONEXCLAMATION|MB_OK "界面已更新，但网络服务更新未完成。请打开设置，关闭并重新启用服务模式。"
+    MessageBox MB_ICONEXCLAMATION|MB_OK "客户端已更新，但网络服务更新未完成。请重新运行安装包并允许管理员提示。" /SD IDOK
   ${EndIf}
 
   ; Copy external binaries
@@ -745,9 +741,6 @@ Section Install
     WriteRegStr SHCTX "Software\Classes\\{{protocol}}\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
     WriteRegStr SHCTX "Software\Classes\\{{protocol}}\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
   {{/each}}
-
-  ; Create uninstaller
-  WriteUninstaller "$INSTDIR\uninstall.exe"
 
   ; Save $INSTDIR in registry for future installations
   WriteRegStr SHCTX "${MANUPRODUCTKEY}" "" $INSTDIR

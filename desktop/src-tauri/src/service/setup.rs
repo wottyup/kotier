@@ -120,7 +120,6 @@ fn execute(request: Request) -> Result<(), String> {
     let owner = &request.config.owner;
     if !owner.starts_with("S-1-") || owner.len() > 184 || !owner.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'S' | b'-')) { return Err("服务所属用户无效".into()); }
     if existing.is_some() && load_config()?.owner != *owner { return Err("网络服务已由另一 Windows 用户启用".into()); }
-    if let Some(service) = &existing { stop(service)?; }
     let data = directory()?;
     fs::create_dir_all(&data).map_err(|error| error.to_string())?;
     protect(&data, owner, true)?;
@@ -133,12 +132,23 @@ fn execute(request: Request) -> Result<(), String> {
     let source = PathBuf::from(std::env::var_os("KOTIER_TEST_HELPER_EXE").ok_or("KOTIER_TEST_HELPER_EXE must point to the built app")?);
     let source_dir = source.parent().ok_or("找不到 Kotier 程序目录")?;
     let host = program.join("kotier-service.exe");
-    fs::copy(&source, &host).map_err(|error| format!("保存服务程序失败：{error}"))?;
+    // Stage before stopping: SCM can report Stopped while the child is still
+    // releasing its executable and core. Never truncate either live image.
+    let mut payload = crate::upgrade::Payload::new(&program).map_err(|error| format!("准备服务更新失败：{error}"))?;
+    payload.add(&source, "kotier-service.exe").map_err(|error| format!("准备服务程序失败：{error}"))?;
     for name in ["easytier_ffi.dll", "wintun.dll", "Packet.dll", "WinDivert64.sys"] {
         let source = [source_dir.join(name), source_dir.join("resources").join(name), PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime").join(name)].into_iter().find(|path| path.is_file()).ok_or_else(|| format!("缺少网络服务组件 {name}"))?;
-        let destination = program.join(name);
-        if destination.is_file() && fs::read(&destination).ok() == fs::read(&source).ok() { continue; }
-        fs::copy(source, destination).map_err(|error| format!("保存服务组件 {name} 失败：{error}"))?;
+        payload.add(&source, name).map_err(|error| format!("准备服务组件 {name} 失败：{error}"))?;
+    }
+    if let Some(service) = &existing {
+        if payload.is_empty() { return start(service); }
+        stop(service)?;
+    }
+    if let Err(error) = payload.apply() {
+        if let Some(service) = &existing {
+            start(service).map_err(|restart| format!("更新服务失败：{error}；恢复服务失败：{restart}"))?;
+        }
+        return Err(format!("更新服务失败：{error}"));
     }
     if existing.is_none() {
         // The first service launch stays idle until the GUI has released its core.

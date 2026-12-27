@@ -1,6 +1,6 @@
 # Kotier Windows 桌面端
 
-这是 Windows 桌面测试版 0.7.0-beta.3（基于 EasyTier 2.6.3 的稳定性修复版）。界面用 Vue 3、TypeScript 和 Vite 编写，Tauri 2 负责 Windows 窗口和本机 EasyTier FFI 调用。
+这是 Windows 桌面测试版 0.7.0-beta.4（基于 EasyTier 2.6.3 的稳定性修复版）。界面用 Vue 3、TypeScript 和 Vite 编写，Tauri 2 负责 Windows 窗口和本机 EasyTier FFI 调用。
 
 Android 与 Windows 在同一 GitHub Release 中提供各自的安装包，版本号分别管理。电脑版按 `Kotier_<版本>_x64-setup.exe` 识别可用更新，并核对 GitHub 提供的文件大小与 SHA-256。
 
@@ -35,6 +35,8 @@ Node 依赖按根目录的 pnpm-workspace.yaml 管理，并使用 F:\1python\xia
 安装程序生成在 `desktop/src-tauri/target/release/bundle/nsis/`。归档时使用带时间戳的新文件名，保留之前的安装包。安装版依赖系统 WebView2。当前开发版未做真实跨设备组网验收，正式分发前还需检查驱动、管理员授权及端到端连通性。
 
 同版本修复和向前升级默认直接覆盖安装并保留配置。命令行指定目录时，NSIS 的 `/D=目录` 必须放在最后；其后添加其他参数会被当成目录的一部分。安装包会迁移曾被误写为 `Kotier LOG=...` 的默认用户目录。
+
+运行中升级时，安装包先在临时目录准备新版，再关闭当前用户在目标安装目录启动的 Kotier 和组网子进程。旧版以管理员身份运行时可能出现 Windows 授权提示。客户端和独立网络服务分别更新，服务文件变化时会短暂断网。文件替换失败会尝试回滚，若无法恢复，错误消息会显示保留备份的位置。
 
 ### 重建修复后的 EasyTier 核心
 

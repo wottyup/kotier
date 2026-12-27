@@ -7,6 +7,8 @@ mod helper;
 mod health;
 #[cfg(windows)]
 mod service;
+#[cfg(windows)]
+mod upgrade;
 #[cfg(all(test, windows))]
 mod engine_recovery_tests;
 
@@ -785,6 +787,8 @@ fn restore_on_login(app: tauri::AppHandle) {
 pub fn run() {
     let launched = Instant::now();
     #[cfg(windows)]
+    if let Some(code) = upgrade::installer_entry() { std::process::exit(code); }
+    #[cfg(windows)]
     if let Some(result) = service::entry() {
         if let Err(error) = result { eprintln!("Kotier 网络服务：{error}"); std::process::exit(1); }
         return;
@@ -858,11 +862,23 @@ pub fn run() {
             {
                 if let Some(event) = activation {
                     let handle = app.handle().clone();
+                    let shutdown = upgrade::shutdown_event();
                     std::thread::spawn(move || {
                         use std::os::windows::io::AsRawHandle;
-                        use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::{WaitForSingleObject, INFINITE}};
-                        while unsafe { WaitForSingleObject(event.as_raw_handle(), INFINITE) } == WAIT_OBJECT_0 {
-                            if FIRST_FRAME.load(Ordering::Acquire) { show_main_window(&handle); }
+                        use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::{WaitForMultipleObjects, INFINITE}};
+                        let mut events = vec![event.as_raw_handle()];
+                        if let Some(quit) = &shutdown { events.push(quit.as_raw_handle()); }
+                        loop {
+                            let signaled = unsafe { WaitForMultipleObjects(events.len() as u32, events.as_ptr(), 0, INFINITE) };
+                            if signaled == WAIT_OBJECT_0 {
+                                if FIRST_FRAME.load(Ordering::Acquire) { show_main_window(&handle); }
+                            } else {
+                                if signaled == WAIT_OBJECT_0 + 1 {
+                                    let _ = handle.state::<AppState>().engine.shutdown_remote();
+                                    handle.exit(0);
+                                }
+                                break;
+                            }
                         }
                     });
                 }

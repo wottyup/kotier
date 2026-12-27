@@ -52,9 +52,13 @@ fn save_config(config: &ServiceConfig) -> Result<(), String> {
 fn wide(value: impl AsRef<OsStr>) -> Vec<u16> { value.as_ref().encode_wide().chain(Some(0)).collect() }
 
 pub(crate) fn current_sid() -> Result<String, String> {
-    use windows_sys::Win32::{Foundation::LocalFree, Security::{Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER}, System::Threading::{GetCurrentProcess, OpenProcessToken}};
+    process_sid(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() })
+}
+
+pub(crate) fn process_sid(process: windows_sys::Win32::Foundation::HANDLE) -> Result<String, String> {
+    use windows_sys::Win32::{Foundation::LocalFree, Security::{Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER}, System::Threading::OpenProcessToken};
     let mut raw = std::ptr::null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) } == 0 { return Err(std::io::Error::last_os_error().to_string()); }
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw) } == 0 { return Err(std::io::Error::last_os_error().to_string()); }
     let token = unsafe { OwnedHandle::from_raw_handle(raw) };
     let mut size = 0;
     unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, std::ptr::null_mut(), 0, &mut size); }
