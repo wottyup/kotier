@@ -22,6 +22,5 @@ const metrics = computed(() => [
         <dd>{{ metric.value }}<span v-if="metric.unit">{{ metric.unit }}</span></dd>
       </div>
     </dl>
-    <div class="network-art" aria-hidden="true"><img src="/kotier-network.webp" alt="" width="520" height="371" /></div>
   </section>
 </template>
