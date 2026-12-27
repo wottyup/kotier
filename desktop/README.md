@@ -32,7 +32,11 @@ Node 依赖按根目录的 pnpm-workspace.yaml 管理，并使用 F:\1python\xia
 
     pnpm --filter kotier-desktop-web tauri:build
 
-安装程序生成在 `desktop/src-tauri/target/release/bundle/nsis/`。归档时使用带时间戳的新文件名，保留之前的安装包。安装版依赖系统 WebView2。当前开发版未做真实跨设备组网验收，正式分发前还需检查驱动、管理员授权及端到端连通性。
+Windows x64 本机默认构建会把带时间戳的安装包保存到当前用户的“下载”目录，终端显示“本机安装请运行”及完整路径。GitHub 发版仍使用 `desktop/src-tauri/target/release/bundle/nsis/` 下的标准文件名。同版本再次构建前会将旧包归档到 `releases/`。安装版依赖系统 WebView2。
+
+如果工作区被 Windows 标记为低完整性，直接双击工作区内的 EXE 可能会提示“拒绝访问（os error 5）”。请取消旧安装窗口，使用“下载”目录中的副本。已有默认构建产物时，可以在工作区根目录只导出安装包，无需重新编译：
+
+    pnpm --filter kotier-desktop-web installer:export
 
 同版本修复和向前升级默认直接覆盖安装并保留配置。命令行指定目录时，NSIS 的 `/D=目录` 必须放在最后；其后添加其他参数会被当成目录的一部分。安装包会迁移曾被误写为 `Kotier LOG=...` 的默认用户目录。
 

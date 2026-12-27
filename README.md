@@ -157,7 +157,7 @@ pnpm --filter kotier-desktop-web tauri:dev
 pnpm --filter kotier-desktop-web tauri:build
 ```
 
-安装包输出位于 `desktop/src-tauri/target/release/bundle/nsis/`。归档时使用新的版本或时间戳文件名，保留已有安装包。更多说明见 [Windows 桌面端文档](desktop/README.md)。
+Windows x64 本机默认构建后，请运行“下载”目录里带时间戳的安装包。GitHub 发布文件位于 `desktop/src-tauri/target/release/bundle/nsis/`。更多说明见 [Windows 桌面端文档](desktop/README.md)。
 
 ## 文档与相关项目
 
