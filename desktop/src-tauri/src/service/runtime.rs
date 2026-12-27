@@ -344,7 +344,11 @@ fn peer_rx_total(info: &Value, peer_ids: &HashSet<u64>) -> HashMap<u64, u128> {
             .filter(|connection| connection.get("is_closed").and_then(Value::as_bool) != Some(true)).collect();
         if connections.is_empty() { continue; }
         let total: u128 = connections.iter()
-            .filter_map(|connection| connection.get("stats")?.get("rx_bytes")?.as_u64())
+            .filter_map(|connection| {
+                let bytes = connection.get("stats")?.get("rx_bytes")?;
+                // Protobuf JSON encodes unsigned 64-bit counters as decimal strings.
+                bytes.as_u64().or_else(|| bytes.as_str()?.parse::<u64>().ok())
+            })
             .map(u128::from).sum();
         totals.insert(peer_id, total);
     }

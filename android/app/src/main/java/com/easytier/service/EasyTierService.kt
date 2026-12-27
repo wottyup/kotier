@@ -12,6 +12,8 @@ import android.util.Log
 import com.easytier.backend.AndroidAdapter
 import com.easytier.backend.BackendClient
 import com.easytier.backend.BackendResult
+import com.easytier.backend.collectNodeInfosFromJson
+import com.easytier.backend.collectProxyCidrsFromJson
 import com.easytier.backend.collectRunningInstanceNames
 import com.easytier.backend.JsonRpcClient
 import com.easytier.backend.jni.JniBackendClient
@@ -77,11 +79,8 @@ object EasyTierService {
             initialized = result.success
             if (result.success) {
                 Log.i(TAG, "Backend initialized")
-                scope.launch {
-                    // 清理上次运行残留的网络实例
-                    stopAllNetworks()
-                    refreshRuntimeState()
-                }
+                // JNI instances belong to this process. Reopening the activity must not stop them.
+                scope.launch { refreshRuntimeState() }
             } else {
                 Log.e(TAG, "Backend init failed: ${result.errorMessage}")
                 _runtimeState.value = RuntimeState()
@@ -202,13 +201,15 @@ object EasyTierService {
             return _runtimeState.value
         }
 
+        val beforeRead = _runtimeState.value
         val networkInfoJson = backend.collectNetworkInfoJson()
         if (networkInfoJson == null) {
             LogService.warn("读取运行实例失败，保留上一次连接状态", source = TAG)
             return _runtimeState.value
         }
         _runtimeState.update { current ->
-            // Keep the last state only for a missing snapshot, never for an explicit core failure.
+            // Ignore a stale poll when another operation changed the state during the JNI call.
+            if (current !== beforeRead) return@update current
             val runningInstances = collectRunningInstanceNames(networkInfoJson, current.runningInstances)
             current.copy(
                 runningInstances = runningInstances,
@@ -313,6 +314,25 @@ object EasyTierService {
         connectivityManager = manager
         vpnNetworkCallback = callback
         physicalNetworkCallback = internetCallback
+    }
+
+    data class VpnStartData(val assignedIp: String, val routes: List<String>)
+
+    suspend fun awaitVpnStartData(config: NetworkConfig): VpnStartData = withContext(Dispatchers.IO) {
+        val fixedIp = if (config.dhcp) "" else NetworkConfig.vpnIpv4Address(config.ipv4)
+        val attempts = if (fixedIp.isBlank()) 20 else 5
+        for (attempt in 1..attempts) {
+            val json = collectNetworkInfoJson()
+            if (json != null) {
+                val local = collectNodeInfosFromJson(json, config.instanceName).find { it.isLocal }
+                val ip = local?.virtualIp?.ifBlank { fixedIp }.orEmpty()
+                if (ip.isNotBlank()) {
+                    return@withContext VpnStartData(ip, collectProxyCidrsFromJson(json, config.instanceName))
+                }
+            }
+            if (attempt < attempts) delay(300)
+        }
+        VpnStartData(fixedIp, emptyList())
     }
 
     suspend fun collectNodeInfos(instanceName: String): List<NodeInfo> {

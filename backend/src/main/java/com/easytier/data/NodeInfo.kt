@@ -12,7 +12,8 @@ data class NodeInfo(
     val natType: String = "",
     val rxBytes: Long = 0,
     val txBytes: Long = 0,
-    val lossRate: Double = 0.0
+    val lossRate: Double = 0.0,
+    val peerId: Long? = null
 ) {
     val connTypeEnum: ConnectionType
         get() = when (connectionType) {

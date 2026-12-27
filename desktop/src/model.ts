@@ -58,14 +58,16 @@ export function devices(info?: Instance): Device[] {
     if (!id || id === '-1' || id === localPeer) continue
     const peer = peers.get(id)
     const connections = Array.isArray(peer?.conns) ? peer.conns as Record<string, unknown>[] : []
-    let best = { rx: 0, tx: 0 }
+    const totals = { rx: 0, tx: 0 }
     let connectionLatency = 0
     for (const connection of connections) {
+      if (connection.is_closed === true) continue
       const tunnel = obj(connection.tunnel)
       const stats = Object.keys(obj(connection.stats)).length ? obj(connection.stats) : Object.keys(obj(connection.conn_stats)).length ? obj(connection.conn_stats) : obj(tunnel.stats)
       const rx = integer(stats.rx_bytes ?? connection.rx_bytes)
       const tx = integer(stats.tx_bytes ?? connection.tx_bytes)
-      if (rx + tx >= best.rx + best.tx) best = { rx, tx }
+      totals.rx += rx
+      totals.tx += tx
       const value = latency(stats, ['latency_ms', 'latency', 'rtt_ms'], ['latency_us', 'rtt_us']) || latency(connection, ['latency_ms', 'latency', 'rtt_ms'], ['latency_us', 'rtt_us'])
       if (value > 0 && (!connectionLatency || value < connectionLatency)) connectionLatency = value
     }
@@ -73,7 +75,7 @@ export function devices(info?: Instance): Device[] {
     const publicServer = Boolean(obj(route.feature_flag).is_public_server)
     result.push({ id, hostname: String(route.hostname || 'peer-' + id), ip: ipText(route.ipv4_addr),
       latency: routeLatency || connectionLatency || latency(obj(peer), ['latency_ms', 'latency'], ['latency_us']),
-      connection: publicServer ? 'server' : peer ? 'direct' : 'relay', rx: best.rx, tx: best.tx, local: false })
+      connection: publicServer ? 'server' : peer ? 'direct' : 'relay', rx: totals.rx, tx: totals.tx, local: false })
   }
   return result
 }

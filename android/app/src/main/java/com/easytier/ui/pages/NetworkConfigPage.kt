@@ -50,7 +50,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import com.easytier.backend.csvToMutableStringList
-import com.easytier.backend.collectProxyCidrsFromJson
 import com.easytier.data.NetworkConfig
 import com.easytier.data.NetworkConfigImport
 import com.easytier.ui.components.AppDialog
@@ -984,28 +983,7 @@ fun NetworkConfigPage() {
                                     return@launch
                                 }
 
-                                var assignedIp = if (!cfg.dhcp && cfg.ipv4.isNotBlank()) {
-                                    NetworkConfig.vpnIpv4Address(cfg.ipv4)
-                                } else {
-                                    ""
-                                }
-                                var routes = mutableListOf<String>()
-                                val attempts = if (assignedIp.isEmpty()) 20 else 5
-                                repeat(attempts) {
-                                    val currentNodes = EasyTierService.collectNodeInfos(cfg.instanceName)
-                                    val localNode = currentNodes.find { it.isLocal }
-                                    if (localNode != null && localNode.virtualIp.isNotEmpty()) {
-                                        assignedIp = localNode.virtualIp
-                                    }
-                                    val jsonStr = EasyTierService.collectNetworkInfoJson()
-                                    if (jsonStr != null) {
-                                        routes = collectProxyCidrsFromJson(jsonStr, cfg.instanceName).toMutableList()
-                                    }
-                                    if (assignedIp.isNotEmpty()) {
-                                        return@repeat
-                                    }
-                                    delay(300)
-                                }
+                                val (assignedIp, routes) = EasyTierService.awaitVpnStartData(cfg)
 
                                 LogService.info("分配的 IP: $assignedIp, 路由: $routes", source = "NetworkConfig")
                                 if (assignedIp.isEmpty()) {

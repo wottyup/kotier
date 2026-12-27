@@ -12,122 +12,123 @@ fun collectNodeInfosFromJson(jsonStr: String, instanceName: String): List<NodeIn
         val map = JSONObject(jsonStr).optJSONObject("map") ?: return emptyList()
         val nodes = mutableListOf<NodeInfo>()
 
-        map.keys().forEach { key ->
-            val value = map.optJSONObject(key) ?: return@forEach
-
-            val nodeObj = value.optJSONObject("my_node_info")
-            if (nodeObj != null) {
-                val ipv4Inet = nodeObj.optJSONObject("virtual_ipv4")
-                val virtualIp = parseIpv4InetToString(ipv4Inet)
-                val hostname = nodeObj.optString("hostname", "")
-                nodes.add(
-                    NodeInfo(
-                        hostname = hostname,
-                        virtualIp = virtualIp,
-                        isLocal = key == instanceName,
-                    )
+        val value = map.optJSONObject(instanceName) ?: return emptyList()
+        val nodeObj = value.optJSONObject("my_node_info")
+        if (nodeObj != null) {
+            val ipv4Inet = nodeObj.optJSONObject("virtual_ipv4")
+            val virtualIp = parseIpv4InetToString(ipv4Inet)
+            val hostname = nodeObj.optString("hostname", "")
+            nodes.add(
+                NodeInfo(
+                    hostname = hostname,
+                    virtualIp = virtualIp,
+                    isLocal = true,
                 )
+            )
+        }
+
+        val peers = value.optJSONArray("peers")
+        val peerMap = mutableMapOf<Long, JSONObject>()
+        if (peers != null) {
+            for (i in 0 until peers.length()) {
+                val peer = peers.optJSONObject(i) ?: continue
+                val peerId = peer.optLong("peer_id", -1L)
+                if (peerId != -1L) peerMap[peerId] = peer
             }
+        }
 
-            val peers = value.optJSONArray("peers")
-            val peerMap = mutableMapOf<Long, JSONObject>()
-            if (peers != null) {
-                for (i in 0 until peers.length()) {
-                    val peer = peers.optJSONObject(i) ?: continue
-                    val peerId = peer.optLong("peer_id", -1L)
-                    if (peerId != -1L) peerMap[peerId] = peer
-                }
-            }
+        val myPeerId = nodeObj?.optLong("peer_id", -1L) ?: -1L
+        val routes = value.optJSONArray("routes")
+        if (routes != null) {
+            for (i in 0 until routes.length()) {
+                val route = routes.optJSONObject(i) ?: continue
+                val peerId = route.optLongCompat("peer_id", -1L)
+                if (peerId == myPeerId || peerId == -1L) continue
 
-            val myPeerId = nodeObj?.optLong("peer_id", -1L) ?: -1L
-            val routes = value.optJSONArray("routes")
-            if (routes != null) {
-                for (i in 0 until routes.length()) {
-                    val route = routes.optJSONObject(i) ?: continue
-                    val peerId = route.optLongCompat("peer_id", -1L)
-                    if (peerId == myPeerId || peerId == -1L) continue
+                val ipv4Addr = route.optJSONObject("ipv4_addr")
+                val virtualIp = parseIpv4InetToString(ipv4Addr)
+                val hostname = route.optString("hostname", "")
+                val routeLatencyMs = route.readLatencyMs(
+                    msKeys = listOf("path_latency", "path_latency_latency_first", "latency_ms", "latency"),
+                    usKeys = listOf("path_latency_us", "path_latency_latency_first_us", "latency_us")
+                )
 
-                    val ipv4Addr = route.optJSONObject("ipv4_addr")
-                    val virtualIp = parseIpv4InetToString(ipv4Addr)
-                    val hostname = route.optString("hostname", "")
-                    val routeLatencyMs = route.readLatencyMs(
-                        msKeys = listOf("path_latency", "path_latency_latency_first", "latency_ms", "latency"),
-                        usKeys = listOf("path_latency_us", "path_latency_latency_first_us", "latency_us")
-                    )
+                val featureFlag = route.optJSONObject("feature_flag")
+                val isPublicServer = featureFlag?.optBoolean("is_public_server", false) ?: false
+                val isDirectlyConnected = peerMap.containsKey(peerId)
 
-                    val featureFlag = route.optJSONObject("feature_flag")
-                    val isPublicServer = featureFlag?.optBoolean("is_public_server", false) ?: false
-                    val isDirectlyConnected = peerMap.containsKey(peerId)
+                val peer = peerMap[peerId]
+                var protocol = ""
+                var rxBytes = 0L
+                var txBytes = 0L
+                var busiestBytes = -1L
+                var lossRate = 0.0
+                var connLatencyMs = 0
 
-                    val peer = peerMap[peerId]
-                    var protocol = ""
-                    var rxBytes = 0L
-                    var txBytes = 0L
-                    var lossRate = 0.0
-                    var connLatencyMs = 0
+                if (peer != null) {
+                    val conns = peer.optJSONArray("conns")
+                    if (conns != null && conns.length() > 0) {
+                        for (connIndex in 0 until conns.length()) {
+                            val conn = conns.optJSONObject(connIndex) ?: continue
+                            if (conn.optBoolean("is_closed", false)) continue
+                            val tunnel = conn.optJSONObject("tunnel")
+                            val tunnelType = tunnel?.optString("tunnel_type", "")?.uppercase().orEmpty()
 
-                    if (peer != null) {
-                        val conns = peer.optJSONArray("conns")
-                        if (conns != null && conns.length() > 0) {
-                            for (connIndex in 0 until conns.length()) {
-                                val conn = conns.optJSONObject(connIndex) ?: continue
-                                val tunnel = conn.optJSONObject("tunnel")
-                                val tunnelType = tunnel?.optString("tunnel_type", "")?.uppercase().orEmpty()
+                            // 新版结构主要在 conn.stats；不同版本也可能在 conn_stats / tunnel.stats / conn 顶层字段。
+                            val stats = conn.optJSONObject("stats")
+                                ?: conn.optJSONObject("conn_stats")
+                                ?: tunnel?.optJSONObject("stats")
+                            val candidateRx = stats?.optLongCompat("rx_bytes", conn.optLongCompat("rx_bytes", 0))
+                                ?: conn.optLongCompat("rx_bytes", 0)
+                            val candidateTx = stats?.optLongCompat("tx_bytes", conn.optLongCompat("tx_bytes", 0))
+                                ?: conn.optLongCompat("tx_bytes", 0)
+                            val candidateLoss = conn.optDouble("loss_rate", 0.0)
+                            val candidateLatencyMs = stats?.readLatencyMs(
+                                msKeys = listOf("latency_ms", "latency", "rtt_ms"),
+                                usKeys = listOf("latency_us", "rtt_us")
+                            ) ?: conn.readLatencyMs(
+                                msKeys = listOf("latency_ms", "latency", "rtt_ms"),
+                                usKeys = listOf("latency_us", "rtt_us")
+                            )
 
-                                // 新版结构主要在 conn.stats；不同版本也可能在 conn_stats / tunnel.stats / conn 顶层字段。
-                                val stats = conn.optJSONObject("stats")
-                                    ?: conn.optJSONObject("conn_stats")
-                                    ?: tunnel?.optJSONObject("stats")
-                                val candidateRx = stats?.optLongCompat("rx_bytes", conn.optLongCompat("rx_bytes", 0))
-                                    ?: conn.optLongCompat("rx_bytes", 0)
-                                val candidateTx = stats?.optLongCompat("tx_bytes", conn.optLongCompat("tx_bytes", 0))
-                                    ?: conn.optLongCompat("tx_bytes", 0)
-                                val candidateLoss = conn.optDouble("loss_rate", 0.0)
-                                val candidateLatencyMs = stats?.readLatencyMs(
-                                    msKeys = listOf("latency_ms", "latency", "rtt_ms"),
-                                    usKeys = listOf("latency_us", "rtt_us")
-                                ) ?: conn.readLatencyMs(
-                                    msKeys = listOf("latency_ms", "latency", "rtt_ms"),
-                                    usKeys = listOf("latency_us", "rtt_us")
-                                )
-
-                                if (tunnelType.isNotBlank() && protocol.isBlank()) {
-                                    protocol = tunnelType
-                                }
-                                if (candidateRx + candidateTx >= rxBytes + txBytes) {
-                                    rxBytes = candidateRx
-                                    txBytes = candidateTx
-                                    lossRate = candidateLoss
-                                }
-                                if (candidateLatencyMs > 0 && (connLatencyMs == 0 || candidateLatencyMs < connLatencyMs)) {
-                                    connLatencyMs = candidateLatencyMs
-                                }
+                            if (tunnelType.isNotBlank() && protocol.isBlank()) {
+                                protocol = tunnelType
+                            }
+                            rxBytes += candidateRx
+                            txBytes += candidateTx
+                            if (candidateRx + candidateTx > busiestBytes) {
+                                busiestBytes = candidateRx + candidateTx
+                                lossRate = candidateLoss
+                            }
+                            if (candidateLatencyMs > 0 && (connLatencyMs == 0 || candidateLatencyMs < connLatencyMs)) {
+                                connLatencyMs = candidateLatencyMs
                             }
                         }
-                        if (connLatencyMs == 0) {
-                            connLatencyMs = peer.readLatencyMs(
-                                msKeys = listOf("latency_ms", "latency"),
-                                usKeys = listOf("latency_us")
-                            )
-                        }
                     }
-
-                    val latencyMs = routeLatencyMs.takeIf { it > 0 } ?: connLatencyMs
-
-                    nodes.add(
-                        NodeInfo(
-                            hostname = hostname.ifEmpty { "peer-$peerId" },
-                            virtualIp = virtualIp,
-                            isLocal = false,
-                            latencyMs = latencyMs,
-                            protocol = protocol,
-                            connectionType = if (isPublicServer) "server" else if (isDirectlyConnected) "direct" else "relay",
-                            rxBytes = rxBytes,
-                            txBytes = txBytes,
-                            lossRate = lossRate
+                    if (connLatencyMs == 0) {
+                        connLatencyMs = peer.readLatencyMs(
+                            msKeys = listOf("latency_ms", "latency"),
+                            usKeys = listOf("latency_us")
                         )
-                    )
+                    }
                 }
+
+                val latencyMs = routeLatencyMs.takeIf { it > 0 } ?: connLatencyMs
+
+                nodes.add(
+                    NodeInfo(
+                        hostname = hostname.ifEmpty { "peer-$peerId" },
+                        virtualIp = virtualIp,
+                        isLocal = false,
+                        latencyMs = latencyMs,
+                        protocol = protocol,
+                        connectionType = if (isPublicServer) "server" else if (isDirectlyConnected) "direct" else "relay",
+                        peerId = peerId,
+                        rxBytes = rxBytes,
+                        txBytes = txBytes,
+                        lossRate = lossRate
+                    )
+                )
             }
         }
 
@@ -137,17 +138,18 @@ fun collectNodeInfosFromJson(jsonStr: String, instanceName: String): List<NodeIn
     }
 }
 
+internal fun JSONObject.isNetworkRunning(): Boolean =
+    optBoolean("running", false) && (isNull("error_msg") || optString("error_msg").isBlank())
+
 fun collectRunningInstanceNames(jsonStr: String, fallbackIfEmpty: Set<String> = emptySet()): Set<String> {
     return try {
-        val map = JSONObject(jsonStr).optJSONObject("map") ?: return fallbackIfEmpty
-        if (map.length() == 0) return fallbackIfEmpty
+        val snapshot = JSONObject(jsonStr)
+        // Protobuf JSON omits an empty map and false booleans.
+        if (snapshot.length() == 0) return emptySet()
+        val map = snapshot.optJSONObject("map") ?: return fallbackIfEmpty
         buildSet {
             map.keys().forEach { key ->
-                val instance = map.optJSONObject(key) ?: return@forEach
-                if (instance.optBoolean("running", true) &&
-                    (instance.isNull("error_msg") || instance.optString("error_msg").isBlank())) {
-                    add(key)
-                }
+                if (map.optJSONObject(key)?.isNetworkRunning() == true) add(key)
             }
         }
     } catch (_: Exception) {

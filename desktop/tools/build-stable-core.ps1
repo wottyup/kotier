@@ -6,14 +6,17 @@ param(
     [string]$YyThunks
 )
 $ErrorActionPreference='Stop'
-$expected='12a7b5a5c51ae6f2a1230fde48ae19465df59ee8'
+$expected='2d5d1c9ee8538dbed4e3111f4f19e73a279a7d3c'
 $sourceDirectory=(Resolve-Path -LiteralPath $Source).Path
 $revision=git -C $sourceDirectory rev-parse HEAD
-if($LASTEXITCODE -ne 0 -or $revision -ne $expected){throw 'Source must be a separate EasyTier v2.6.3 checkout (12a7b5a).'}
-$patch=Join-Path $PSScriptRoot 'easytier-2.6.3-stability.patch'
-git -C $sourceDirectory apply --reverse --check $patch 2>$null
-if($LASTEXITCODE -ne 0){
-    if(git -C $sourceDirectory status --porcelain){throw 'Source has unrelated changes; use a clean separate checkout.'}
+if($LASTEXITCODE -ne 0 -or $revision -ne $expected){throw 'Source must be a separate EasyTier v2.7.2 checkout (2d5d1c9).'}
+$patch=Join-Path $PSScriptRoot 'easytier-2.7.2-stability.patch'
+$changes=git -C $sourceDirectory status --porcelain
+if($LASTEXITCODE -ne 0){throw 'Could not read EasyTier checkout status.'}
+if($changes){
+    git -C $sourceDirectory apply --reverse --check $patch
+    if($LASTEXITCODE -ne 0){throw 'Use a clean separate checkout or the patched EasyTier v2.7.2 source.'}
+}else{
     git -C $sourceDirectory apply --check $patch
     if($LASTEXITCODE -ne 0){throw 'The stability patch does not apply to this source.'}
     git -C $sourceDirectory apply $patch

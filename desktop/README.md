@@ -1,6 +1,6 @@
 # Kotier Windows 桌面端
 
-这是 Windows 桌面测试版 0.7.0-beta.5（基于 EasyTier 2.6.3 的稳定性修复版）。界面用 Vue 3、TypeScript 和 Vite 编写，Tauri 2 负责 Windows 窗口和本机 EasyTier FFI 调用。
+这是 Windows 桌面测试版 0.7.0-beta.6（EasyTier 2.7.2）。界面用 Vue 3、TypeScript 和 Vite 编写，Tauri 2 负责 Windows 窗口和本机 EasyTier FFI 调用。
 
 Android 与 Windows 在同一 GitHub Release 中提供各自的安装包，版本号分别管理。电脑版按 `Kotier_<版本>_x64-setup.exe` 识别可用更新，并核对 GitHub 提供的文件大小与 SHA-256。
 
@@ -44,7 +44,7 @@ Windows x64 本机默认构建会把带时间戳的安装包保存到当前用�
 
 ### 重建修复后的 EasyTier 核心
 
-使用独立的 EasyTier `v2.6.3` 源码目录，提交为 `12a7b5a5c51ae6f2a1230fde48ae19465df59ee8`。`tools/easytier-2.6.3-stability.patch` 包含 UDP 接收锁、网络线程心跳、Windows 网卡初始化与重建、入口连接以及启动状态上报修复。构建时需要使用带补丁的 DLL。
+使用独立的 [EasyTier `v2.7.2`](https://github.com/EasyTier/EasyTier/tree/v2.7.2) Git 工作区，提交为 `2d5d1c9ee8538dbed4e3111f4f19e73a279a7d3c`。脚本应用 `tools/easytier-2.7.2-stability.patch`，保留网络线程心跳、Windows 网卡初始化与写入异常恢复，并复用已有的网卡规则。桌面程序、管理员辅助进程和系统服务使用同一份 DLL。
 
 ```powershell
 .\desktop\tools\build-stable-core.ps1 -Source <独立源码目录> -Protoc <protoc.exe> -Libclang <libclang目录> -VcLtl <VC-LTL目录> -YyThunks <YY-Thunks目录>

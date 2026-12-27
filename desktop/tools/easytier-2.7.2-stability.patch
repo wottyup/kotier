@@ -1,0 +1,238 @@
+diff --git a/easytier-contrib/easytier-ffi/src/lib.rs b/easytier-contrib/easytier-ffi/src/lib.rs
+index 6c332c8..c2fd0a3 100644
+--- a/easytier-contrib/easytier-ffi/src/lib.rs
++++ b/easytier-contrib/easytier-ffi/src/lib.rs
+@@ -52,6 +52,26 @@ use std::ffi::{c_char, c_int, c_void};
+ 
+ // ===== Network Management API =====
+ 
++/// Milliseconds since the last network executor heartbeat, or u64::MAX if unavailable.
++/// # Safety
++/// A non-null name must be a valid NUL-terminated UTF-8 string.
++#[cfg(all(windows, feature = "c-abi"))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn network_heartbeat_age_ms(name: *const c_char) -> u64 {
++    if name.is_null() {
++        return u64::MAX;
++    }
++    let Ok(name) = (unsafe { std::ffi::CStr::from_ptr(name) }).to_str() else {
++        return u64::MAX;
++    };
++    state::resolve_instance_id_by_name(name)
++        .ok()
++        .flatten()
++        .and_then(|id| state::ffi_context().manager.instance(id))
++        .and_then(|instance| easytier::instance::factory::native_heartbeat_age_ms(&instance))
++        .unwrap_or(u64::MAX)
++}
++
+ /// Validate a TOML network config string.
+ ///
+ /// This only parses and validates the config. It does not start an instance and
+diff --git a/easytier/src/arch/windows.rs b/easytier/src/arch/windows.rs
+index 2fb4e1d..3b99546 100644
+--- a/easytier/src/arch/windows.rs
++++ b/easytier/src/arch/windows.rs
+@@ -228,7 +228,10 @@ pub fn do_add_self_to_firewall_allowlist(inbound: bool) -> anyhow::Result<()> {
+ 
+         // Get rule collection and add new rule
+         let rules = policy.Rules()?;
+-        rules.Remove(&name)?; // Remove existing rule with same name first
++        // Reuse an existing rule rather than rewriting it on every reconnect.
++        if rules.Item(&name).is_ok() {
++            return Ok(());
++        }
+         rules.Add(&rule)?;
+     }
+ 
+@@ -259,20 +262,7 @@ pub fn add_interface_to_firewall_allowlist(interface_name: &str) -> anyhow::Resu
+         interface_name
+     );
+ 
+-    // Create rules for each protocol type
+-    add_protocol_firewall_rules(&policy, interface_name, "TCP", Some(6))?; // TCP protocol number 6
+-    tracing::debug!("Added TCP firewall rules for interface: {}", interface_name);
+-
+-    add_protocol_firewall_rules(&policy, interface_name, "UDP", Some(17))?; // UDP protocol number 17
+-    tracing::debug!("Added UDP firewall rules for interface: {}", interface_name);
+-
+-    add_protocol_firewall_rules(&policy, interface_name, "ICMP", Some(1))?; // ICMP protocol number 1
+-    tracing::debug!(
+-        "Added ICMP firewall rules for interface: {}",
+-        interface_name
+-    );
+-
+-    // Add fallback rules for all protocols
++    // The existing interface-scoped ALL pair covers all three protocols.
+     add_protocol_firewall_rules(&policy, interface_name, "ALL", None)?;
+     tracing::debug!(
+         "Added fallback all-protocols rules for interface: {}",
+@@ -392,18 +382,11 @@ pub fn remove_interface_firewall_rules(interface_name: &str) -> anyhow::Result<(
+     let rules = unsafe { policy.Rules()? };
+     let mut failures = Vec::new();
+ 
+-    for protocol_name in ["TCP", "UDP", "ICMP", "ALL"] {
+-        for direction in ["Inbound", "Outbound"] {
+-            let rule_name = format!(
+-                "EasyTier {} - {} Protocol ({})",
+-                interface_name, protocol_name, direction
+-            );
+-            let name_bstr = BSTR::from(&rule_name);
+-            // Removing a missing rule succeeds. Keep trying the remaining
+-            // rules on failure, but report failures to the caller.
+-            if let Err(error) = unsafe { rules.Remove(&name_bstr) } {
+-                failures.push(format!("{rule_name}: {error}"));
+-            }
++    for direction in ["Inbound", "Outbound"] {
++        let rule_name = format!("EasyTier {interface_name} - ALL Protocol ({direction})");
++        let name_bstr = BSTR::from(&rule_name);
++        if let Err(error) = unsafe { rules.Remove(&name_bstr) } {
++            failures.push(format!("{rule_name}: {error}"));
+         }
+     }
+ 
+diff --git a/easytier/src/common/ifcfg/windows.rs b/easytier/src/common/ifcfg/windows.rs
+index 003d03f..8046e5f 100644
+--- a/easytier/src/common/ifcfg/windows.rs
++++ b/easytier/src/common/ifcfg/windows.rs
+@@ -59,6 +59,16 @@ fn format_win_error(error: u32) -> String {
+ 
+ impl WindowsIfConfiger {
+     pub fn get_interface_index(name: &str) -> Option<u32> {
++        // A newly created adapter has no IP yet. Address enumeration can
++        // omit it until after the very address assignment we are waiting for.
++        use winapi::shared::netioapi::{ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex};
++        let alias: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
++        let mut luid = winapi::shared::ifdef::NET_LUID_LH { Value: 0 };
++        let mut index = 0;
++        if unsafe { ConvertInterfaceAliasToLuid(alias.as_ptr(), &mut luid) == 0
++            && ConvertInterfaceLuidToIndex(&luid, &mut index) == 0 } {
++            return Some(index);
++        }
+         crate::arch::windows::find_interface_index(name).ok()
+     }
+ 
+@@ -128,6 +138,10 @@ impl WindowsIfConfiger {
+             };
+ 
+             if GetIfEntry(&mut if_row) == NO_ERROR.0 {
++                // GetIfEntry overwrites the requested state with the old one.
++                let requested = if up { 1 } else { 2 };
++                if if_row.dwAdminStatus == requested { return Ok(()); }
++                if_row.dwAdminStatus = requested;
+                 if SetIfEntry(&if_row) == NO_ERROR.0 {
+                     Ok(())
+                 } else {
+diff --git a/easytier/src/instance/factory.rs b/easytier/src/instance/factory.rs
+index dfd5cd3..6b4049e 100644
+--- a/easytier/src/instance/factory.rs
++++ b/easytier/src/instance/factory.rs
+@@ -23,6 +23,14 @@ use super::{
+ };
+ 
+ pub type NativeCoreInstance = CoreInstance<NativeInstanceHost>;
++
++#[cfg(windows)]
++pub fn native_heartbeat_age_ms(instance: &NativeCoreInstance) -> Option<u64> {
++    instance
++        .runtime_host::<NativeInstanceRuntimeHost>()?
++        .heartbeat_age_ms()
++}
++
+ #[cfg(all(feature = "management-rpc", feature = "tun"))]
+ mod mobile_tun;
+ #[cfg(all(feature = "management-rpc", feature = "tun"))]
+diff --git a/easytier/src/instance/runtime_host.rs b/easytier/src/instance/runtime_host.rs
+index 8a32be2..973a3ad 100644
+--- a/easytier/src/instance/runtime_host.rs
++++ b/easytier/src/instance/runtime_host.rs
+@@ -39,12 +39,20 @@ pub(crate) struct NativeInstanceRuntimeHost {
+     global_ctx: ArcGlobalCtx,
+     operation: Arc<Mutex<()>>,
+     cancel: CancellationToken,
++    #[cfg(windows)]
++    heartbeat: Arc<std::sync::Mutex<std::time::Instant>>,
+     event_journal: EventJournal,
+     tun: NativeTunRuntime,
+     executor: Option<Arc<NativeInstanceExecutor>>,
+ }
+ 
+ impl NativeInstanceRuntimeHost {
++    #[cfg(windows)]
++    pub(super) fn heartbeat_age_ms(&self) -> Option<u64> {
++        self.executor.as_ref()?;
++        Some(self.heartbeat.lock().ok()?.elapsed().as_millis() as u64)
++    }
++
+     #[cfg(test)]
+     pub(crate) fn new(
+         global_ctx: ArcGlobalCtx,
+@@ -71,8 +79,29 @@ impl NativeInstanceRuntimeHost {
+             shared_virtual_nic_registry,
+         );
+         let event_journal = EventJournal::new(&global_ctx);
++        #[cfg(windows)]
++        let heartbeat = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
++        #[cfg(windows)]
++        if let Some(runtime) = &executor {
++            // Measure the instance workers, not the independent FFI management runtime.
++            let last = Arc::downgrade(&heartbeat);
++            let stop = cancel.clone();
++            runtime.handle().spawn(async move {
++                loop {
++                    tokio::select! {
++                        _ = stop.cancelled() => break,
++                        _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
++                    }
++                    let Some(last) = last.upgrade() else { break };
++                    let Ok(mut timestamp) = last.lock() else { break };
++                    *timestamp = std::time::Instant::now();
++                }
++            });
++        }
+         Arc::new(Self {
+             global_ctx,
++            #[cfg(windows)]
++            heartbeat,
+             event_journal,
+             operation: Arc::new(Mutex::new(())),
+             cancel,
+diff --git a/easytier/src/instance/virtual_nic.rs b/easytier/src/instance/virtual_nic.rs
+index 07ff92d..fd36c0a 100644
+--- a/easytier/src/instance/virtual_nic.rs
++++ b/easytier/src/instance/virtual_nic.rs
+@@ -1290,14 +1290,31 @@ impl NicCtx {
+         self.tasks.spawn(async move {
+             // unlock until coroutine finished
+             let mut channel = channel.lock().await;
++            #[cfg(windows)]
++            let mut write_failures = 0;
+             while let Some(packet) = channel.recv().await {
+                 tracing::trace!(
+                     "[USER_PACKET] forward packet from peers to nic. packet: {:?}",
+                     packet
+                 );
+-                let ret = sink.send(packet.into_tun_packet()).await;
+-                if ret.is_err() {
+-                    tracing::error!(?ret, "do_forward_tunnel_to_nic sink error");
++                let send = sink.send(packet.into_tun_packet());
++                #[cfg(not(windows))]
++                if let Err(error) = send.await {
++                    tracing::error!(?error, "do_forward_tunnel_to_nic sink error");
++                }
++                // Wake the NIC supervisor if a Windows writer stalls or repeatedly fails.
++                #[cfg(windows)]
++                match tokio::time::timeout(std::time::Duration::from_secs(3), send).await {
++                    Ok(Ok(())) => write_failures = 0,
++                    Ok(Err(error)) => {
++                        tracing::warn!(?error, "virtual NIC write failed");
++                        write_failures += 1;
++                        if write_failures >= 4 {
++                            break;
++                        }
++                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
++                    }
++                    Err(_) => break,
+                 }
+             }
+             close_notifier.notify_one();

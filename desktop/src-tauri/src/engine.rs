@@ -12,7 +12,7 @@ struct Pair { key: *const c_char, value: *const c_char }
 
 type Parse = unsafe extern "C" fn(*const c_char) -> i32;
 type Run = unsafe extern "C" fn(*const c_char) -> i32;
-type Retain = unsafe extern "C" fn(*const *const c_char, usize) -> i32;
+type DeleteNetwork = unsafe extern "C" fn(*const *const c_char, usize) -> i32;
 type Collect = unsafe extern "C" fn(*mut Pair, usize) -> i32;
 type Error = unsafe extern "C" fn(*mut *const c_char);
 type Free = unsafe extern "C" fn(*const c_char);
@@ -344,16 +344,11 @@ impl Engine {
     }
 
     fn stop_local(&self, instance: &str) -> Result<(), String> {
-        // Stopping must not depend on collect_network_infos: that function
-        // performs RPCs for every peer and may omit an unhealthy instance.
-        let names = self.active_instances.lock().map_err(|_| "网络实例记录不可用")?
-            .iter().filter(|name| name.as_str() != instance)
-            .map(|name| CString::new(name.as_str()).map_err(|_| "网络实例名称无效".to_string()))
-            .collect::<Result<Vec<_>, _>>()?;
+        // Delete only the requested network; a concurrent start need not be in our local snapshot.
+        let name = CString::new(instance).map_err(|_| "网络实例名称无效".to_string())?;
         self.with_library(|library| unsafe {
-            let retain = library.get::<Retain>(b"retain_network_instance").map_err(|error| error.to_string())?;
-            let pointers: Vec<*const c_char> = names.iter().map(|name| name.as_ptr()).collect();
-            if retain(pointers.as_ptr(), pointers.len()) != 0 { return Err(Self::last_error(library)); }
+            let delete = library.get::<DeleteNetwork>(b"delete_network_instance").map_err(|error| error.to_string())?;
+            if delete(&name.as_ptr(), 1) != 0 { return Err(Self::last_error(library)); }
             Ok(())
         })?;
         self.active_instances.lock().map_err(|_| "网络实例记录不可用".to_string())?.remove(instance);

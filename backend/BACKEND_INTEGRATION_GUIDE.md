@@ -20,7 +20,7 @@ UI Page
   -> BackendClient
   -> JniBackendClient
   -> EasyTierJNI
-  -> libeasytier_ffi.so / libeasytier_android_jni.so
+  -> libeasytier_android_jni.so (EasyTier 2.7.2)
 ```
 
 这里要注意：
@@ -92,10 +92,17 @@ backend/
 
 #### `src/main/jniLibs/arm64-v8a/`
 
-- native so 打包位置
-- 当前已经由 backend 统一承载：
-  - `libeasytier_ffi.so`
-  - `libeasytier_android_jni.so`
+Android 只打包 `libeasytier_android_jni.so`。EasyTier 2.7.2 已把 FFI 静态链接到 JNI，不能再从旧版复制独立的 FFI 库。停止一个网络使用 `deleteNetworkInstance`；全部停止仍使用 `retainNetworkInstance(null)`。
+
+在官方 [v2.7.2 源码](https://github.com/EasyTier/EasyTier/tree/v2.7.2)（提交 `2d5d1c9ee8538dbed4e3111f4f19e73a279a7d3c`）根目录重建。准备 Rust、cargo-ndk、Android NDK r28、protoc 与 libclang，设置 `ANDROID_NDK_HOME`、`PROTOC`、`LIBCLANG_PATH`。以下命令使用 PowerShell：
+
+```powershell
+rustup target add aarch64-linux-android
+$env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = '-C link-arg=-Wl,-z,max-page-size=16384'
+cargo ndk -t arm64-v8a --platform 26 build --locked --release -p easytier-android-jni
+```
+
+将 `target/aarch64-linux-android/release/libeasytier_android_jni.so` 放入本节目录，再构建 APK。升级核心时同步更新 `EasyTierJNI.coreVersion`。
 
 ## app 侧和 backend 侧的边界
 

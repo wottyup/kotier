@@ -5,6 +5,7 @@ import com.easytier.backend.BackendClient
 import com.easytier.backend.BackendResult
 import com.easytier.backend.collectNodeInfosFromJson
 import com.easytier.backend.collectRunningInstanceNames
+import com.easytier.backend.isNetworkRunning
 import com.easytier.backend.redactTomlSecrets
 import com.easytier.backend.protocol.NetworkListResult
 import com.easytier.backend.protocol.NetworkStateResult
@@ -55,7 +56,7 @@ class JniBackendClient : BackendClient {
             }
             if (info != null) {
                 if (!info.isNull("error_msg") && info.optString("error_msg").isNotBlank()) return false
-                if (info.optBoolean("running", true) && info.optJSONObject("my_node_info") != null &&
+                if (info.isNetworkRunning() && info.optJSONObject("my_node_info") != null &&
                     socksReady(config.clashSocksPort)) return true
             }
             delay(150)
@@ -65,15 +66,9 @@ class JniBackendClient : BackendClient {
 
     override fun initialize(): BackendResult {
         return try {
-            @Suppress("UNUSED_EXPRESSION")
-            EasyTierJNI
+            backendVersion = EasyTierJNI.coreVersion
             initialized = true
-            backendVersion = try {
-                EasyTierJNI.getLastError().let {
-                    if (it.isNullOrEmpty()) "2.x" else it
-                }
-            } catch (_: Exception) { "2.x" }
-            Log.i(TAG, "EasyTier JNI initialized")
+            Log.i(TAG, "EasyTier JNI initialized: $backendVersion")
             BackendResult.ok()
         } catch (e: UnsatisfiedLinkError) {
             Log.e(TAG, "JNI init failed: ${e.message}")
@@ -179,17 +174,7 @@ class JniBackendClient : BackendClient {
         if (!initialized) return@withContext BackendResult.fail("not initialized")
 
         try {
-            // Retain other instances even if their startup is still in progress.
-            val infosJson = EasyTierJNI.collectNetworkInfos(16)
-                ?: return@withContext BackendResult.fail("无法读取网络实例列表")
-            val namesToRetain = JSONObject(infosJson).getJSONObject("map").keys().asSequence()
-                .filter { it != instanceName }.toList()
-
-            val result = if (namesToRetain.isEmpty()) {
-                EasyTierJNI.stopAllInstances()
-            } else {
-                EasyTierJNI.retainNetworkInstance(namesToRetain.toTypedArray())
-            }
+            val result = EasyTierJNI.deleteNetworkInstance(instanceName)
 
             if (result == 0) {
                 Log.i(TAG, "网络实例已停止: $instanceName")
@@ -252,7 +237,6 @@ class JniBackendClient : BackendClient {
 
         try {
             val jsonStr = EasyTierJNI.collectNetworkInfos(16) ?: return@withContext emptyList()
-            Log.i(TAG, "collectNetworkInfos raw: $jsonStr")
             collectNodeInfosFromJson(jsonStr, instanceName)
         } catch (e: Exception) {
             Log.e(TAG, "collectNodeInfos error", e)
@@ -338,7 +322,7 @@ class JniBackendClient : BackendClient {
                     NetworkSummary(
                         instanceName = key,
                         networkName = nodeInfo?.optString("hostname", null),
-                        running = inst.has("my_node_info"),
+                        running = inst.isNetworkRunning(),
                         virtualIpv4 = nodeInfo?.optJSONObject("virtual_ipv4")
                             ?.optJSONObject("address")?.optString("addr", null),
                         peerCount = peers?.length() ?: 0,
@@ -357,7 +341,6 @@ class JniBackendClient : BackendClient {
             val map = JSONObject(jsonStr).optJSONObject("map") ?: return NetworkStateResult(instanceName, running = false)
             val inst = map.optJSONObject(instanceName) ?: return NetworkStateResult(instanceName, running = false)
 
-            val hasNodeInfo = inst.has("my_node_info")
             val peers = inst.optJSONArray("peers") ?: JSONArray()
             val routes = inst.optJSONArray("routes") ?: JSONArray()
             val events = inst.optJSONArray("events") ?: JSONArray()
@@ -400,7 +383,7 @@ class JniBackendClient : BackendClient {
 
             NetworkStateResult(
                 instanceName = instanceName,
-                running = hasNodeInfo,
+                running = inst.isNetworkRunning(),
                 nodes = protocolNodes,
                 routes = protocolRoutes,
                 logTail = logEntries

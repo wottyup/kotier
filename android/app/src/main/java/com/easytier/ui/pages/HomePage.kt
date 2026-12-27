@@ -125,7 +125,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import com.easytier.R
-import com.easytier.backend.collectProxyCidrsFromJson
 import com.easytier.data.NetworkConfig
 import com.easytier.data.NodeInfo
 import com.easytier.service.EasyTierService
@@ -405,44 +404,35 @@ private fun DashboardScreen(
     }
 
     LaunchedEffect(activeConfig?.instanceName, isRunning) {
+        nodes = emptyList()
+        downloadHistory = List(30) { 0f }
+        uploadHistory = List(30) { 0f }
+        currentDownloadRate = 0f
+        currentUploadRate = 0f
         val instanceName = activeConfig?.instanceName
-        if (!isRunning || instanceName.isNullOrBlank()) {
-            nodes = emptyList()
-            return@LaunchedEffect
-        }
-        while (true) {
-            nodes = EasyTierService.collectNodeInfos(instanceName)
-            delay(3000)
-        }
-    }
+        if (!isRunning || instanceName.isNullOrBlank()) return@LaunchedEffect
 
-    // 实时网速追踪
-    LaunchedEffect(activeConfig?.instanceName, isRunning) {
-        val instanceName = activeConfig?.instanceName
-        if (!isRunning || instanceName.isNullOrBlank()) {
-            downloadHistory = List(30) { 0f }
-            uploadHistory = List(30) { 0f }
-            currentDownloadRate = 0f
-            currentUploadRate = 0f
-            return@LaunchedEffect
-        }
-        delay(500)
-        val initialNodes = EasyTierService.collectNodeInfos(instanceName)
-        var prevRx = initialNodes.sumOf { it.rxBytes }
-        var prevTx = initialNodes.sumOf { it.txBytes }
+        var previous = emptyMap<Long?, NodeInfo>()
+        var lastSample = 0L
         while (true) {
+            val snapshot = EasyTierService.collectNodeInfos(instanceName)
+            val now = android.os.SystemClock.elapsedRealtime()
+            nodes = snapshot
+            val peers = snapshot.filter { it.peerId != null }.associateBy { it.peerId }
+            if (lastSample != 0L && now > lastSample) {
+                val seconds = (now - lastSample) / 1000f
+                fun rate(bytes: (NodeInfo) -> Long): Float = peers.values.sumOf { peer ->
+                    val old = previous[peer.peerId] ?: return@sumOf 0L
+                    (bytes(peer) - bytes(old)).coerceAtLeast(0L)
+                } / seconds
+                currentDownloadRate = rate { it.rxBytes }
+                currentUploadRate = rate { it.txBytes }
+                downloadHistory = downloadHistory.drop(1) + currentDownloadRate
+                uploadHistory = uploadHistory.drop(1) + currentUploadRate
+            }
+            previous = peers
+            lastSample = now
             delay(2000)
-            val currentNodes = EasyTierService.collectNodeInfos(instanceName)
-            val curRx = currentNodes.sumOf { it.rxBytes }
-            val curTx = currentNodes.sumOf { it.txBytes }
-            val rxRate = ((curRx - prevRx).toFloat() / 2f).coerceAtLeast(0f)
-            val txRate = ((curTx - prevTx).toFloat() / 2f).coerceAtLeast(0f)
-            prevRx = curRx
-            prevTx = curTx
-            currentDownloadRate = rxRate
-            currentUploadRate = txRate
-            downloadHistory = (downloadHistory.drop(1) + rxRate).toList()
-            uploadHistory = (uploadHistory.drop(1) + txRate).toList()
         }
     }
 
@@ -1394,28 +1384,7 @@ private fun DashboardScreen(
 }
 
 private suspend fun startVpnForConfig(context: Activity, cfg: NetworkConfig): Boolean {
-    var assignedIp = if (!cfg.dhcp && cfg.ipv4.isNotBlank()) {
-        NetworkConfig.vpnIpv4Address(cfg.ipv4)
-    } else {
-        ""
-    }
-    var routes = emptyList<String>()
-
-    val attempts = if (assignedIp.isBlank()) 20 else 5
-    repeat(attempts) {
-        val currentNodes = EasyTierService.collectNodeInfos(cfg.instanceName)
-        val local = currentNodes.find { it.isLocal }
-        if (local != null && local.virtualIp.isNotBlank()) {
-            assignedIp = local.virtualIp
-        }
-        val networkInfoJson = EasyTierService.collectNetworkInfoJson()
-        if (networkInfoJson != null) {
-            routes = collectProxyCidrsFromJson(networkInfoJson, cfg.instanceName)
-        }
-        if (assignedIp.isNotBlank()) return@repeat
-        delay(300)
-    }
-
+    val (assignedIp, routes) = EasyTierService.awaitVpnStartData(cfg)
     val vpnIpv4 = resolveVpnIpv4(cfg, assignedIp)
     if (vpnIpv4.isBlank()) {
         val stopResult = EasyTierService.stopNetwork(cfg.instanceName)

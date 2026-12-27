@@ -83,7 +83,7 @@ SOCKS5 端口由 Kotier 提供，不是代理软件的外网代理端口。仅�
 └── 版本记录.md
 ```
 
-本地安装包归档、依赖缓存、Windows 运行库和签名材料按忽略规则管理。Android 所需的 JNI 原生库位于 `backend/src/main/jniLibs/arm64-v8a/`。
+本地安装包归档、依赖缓存、Windows 运行库和签名材料按忽略规则管理。Android 和 Windows 使用 [EasyTier v2.7.2](https://github.com/EasyTier/EasyTier/releases/tag/v2.7.2)。Android 的 ARM64 原生库随仓库提供，[重建步骤](backend/BACKEND_INTEGRATION_GUIDE.md)见后端接入文档。
 
 Android 与 Windows 安装包统一放在同一条 GitHub Release 中。发布标签标识整次发布，两端版本号分别从 APK、EXE 文件名识别，不要求相同。
 
@@ -106,7 +106,7 @@ cd android
 
 共存测试变体使用独立的应用包名，可以与普通版并存；当前构建脚本会在共存 Debug 构建结束后更新下一次的开发序号。版本配置见 [android/version.properties](android/version.properties)。
 
-公开测试版使用原应用名称 Kotier、原包名与正式签名，并在节点列表提供无 TUN 与 SOCKS5 设置。`releaseChannel=beta`、`betaSequence=1` 对应 `4.2.48-beta.1`；`versionCode` 独立递增，后续正式版同样需要更高的版本代码。
+公开测试版使用原应用名称 Kotier、原包名与正式签名，并在节点列表提供无 TUN 与 SOCKS5 设置。`releaseChannel=beta`、`betaSequence=2` 对应 `4.2.48-beta.2`；`versionCode` 独立递增，后续正式版同样需要更高的版本代码。
 
 Release 构建需要先准备自己的签名文件，并参照 [签名配置示例](android/keystore.properties.example) 创建 `android/keystore.properties`，然后运行：
 
@@ -136,7 +136,7 @@ pnpm --filter kotier-desktop-web dev
 
 浏览器打开 `http://127.0.0.1:1420/`，修改 Vue、TypeScript 或 CSS 后即可热更新。浏览器预览使用本地示例数据。
 
-要调用本机 EasyTier 核心，先在 `desktop/runtime/` 准备与项目 FFI 接口匹配的运行库：
+按[桌面端构建说明](desktop/README.md#重建修复后的-easytier-核心)从 EasyTier v2.7.2 生成带服务心跳的 DLL，然后在 `desktop/runtime/` 准备以下运行库：
 
 ```text
 easytier_ffi.dll
